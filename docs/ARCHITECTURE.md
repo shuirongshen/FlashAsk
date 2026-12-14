@@ -15,8 +15,9 @@
 ## 3. DeepSeek V4.1 Flash API Integration
 
 - **Endpoint**: `POST https://api.deepseek.com/chat/completions`
-- **Model**: Fixed to `"deepseek-flash"` (DeepSeek V4.1 Flash).
+- **Model**: `"deepseek-flash"` is the stable API alias. DeepSeek switched it to V4.1-Flash-1214 on December 14, 2026. [Release notes](https://api-docs.deepseek.com/updates/#deepseek-v41-flash-1214-update)
 - **Thinking Mode**: Controlled solely by `{"thinking": {"type": "enabled" | "disabled"}}` using DeepSeek's default reasoning effort (no `temperature` or `top_p` exposed).
 - **Web Search**: Declares official server-side tools `[{"type": "deepseek_web_search"}, {"type": "deepseek_read_url"}]`.
-- **Multi-turn Fidelity**: Assistant messages preserve `reasoning_content` and `server_tool_calls` verbatim across subsequent turns, and parse `delta.annotations` (`url_citation`) and `usage` from the final streaming chunk.
-- **Vision**: Attached screenshots or pasted clipboard images are sent inline as `image_url` base64 data URIs with `"detail": "original"`.
+- **Multi-turn context** keeps questions, answers, and the original order so consecutive requests can reuse DeepSeek's automatic prefix cache. Local history retains all reasoning. Requests send previous `reasoning_content` when tools are declared and preserve `server_tool_calls` even after web search is turned off, so pages read earlier can still be restored from their signatures. See [Thinking Mode](https://api-docs.deepseek.com/guides/thinking_mode/), [Web Tools](https://api-docs.deepseek.com/guides/web_tools/) and [Context Caching](https://api-docs.deepseek.com/guides/kv_cache/).
+- **Vision** uses inline `image_url` data URIs. The optional settings checkbox requests `"detail": "low"` for images above 512 × 512 pixels by area in older turns. The two most recent user messages with images keep original detail, including during text-only follow-ups. The same image data is uploaded, and DeepSeek downsamples it for inference. Adding another image-bearing turn can change the request prefix. See [Vision](https://api-docs.deepseek.com/guides/vision/).
+- **Usage** reads the final stream's token counts, including `prompt_cache_hit_tokens` and `prompt_cache_miss_tokens`. Those figures reflect actual billed input categories. [Models and Pricing](https://api-docs.deepseek.com/quick_start/pricing/)

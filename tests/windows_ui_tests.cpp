@@ -214,10 +214,11 @@ struct WindowTest {
                                 MAKELPARAM(outer.left + MulDiv(x,dpi,96), outer.top + MulDiv(y,dpi,96)));
         };
         CHECK(hit_window(80,7) == HTCAPTION && hit_window(2,80) == HTLEFT);
-        CHECK(hit_window(660,21) == HTCLIENT);
+        CHECK(hit_window(660,21) == HTCAPTION);
+        CHECK(hit_window(340,15) == HTCAPTION && hit_window(340,30) == HTCLIENT);
         RECT input{};
         CHECK(GetWindowRect(w.hwnd_input_, &input));
-        CHECK(input.top == outer.top + MulDiv(14,dpi,96));
+        CHECK(input.top == outer.top + MulDiv(26,dpi,96));
         CHECK(w.HitTestButton(660,21) == ChromeBtnId::None);
         CHECK(w.HitTestButton(648,98) == ChromeBtnId::Send);
         CHECK(w.HitTestButton(554,98) == ChromeBtnId::History);
@@ -377,6 +378,8 @@ struct WindowTest {
         CHECK(!w.compact_ && w.active_conv_id_ == 0);
         CHECK(w.HitTestButton(630, 22) == ChromeBtnId::None);
         CHECK(w.HitTestButton(592, 446) == ChromeBtnId::History);
+        CHECK(GetWindowRect(w.hwnd_, &outer));
+        CHECK(hit_window(340,16) == HTCAPTION && hit_window(340,2) == HTTOP);
         RECT history{}, window{};
         CHECK(GetWindowRect(w.hwnd_sidebar_list_, &history));
         CHECK(GetWindowRect(w.hwnd_, &window));
@@ -432,6 +435,45 @@ struct WindowTest {
             CHECK(w.renderer_.RenderTarget() && height > 0);
         };
         draw();
+        CHECK(GetWindowRect(w.hwnd_, &outer));
+        CHECK(hit_window(340,15) == HTCAPTION && hit_window(60,24) == HTCAPTION);
+        CHECK(hit_window(340,2) == HTTOP && hit_window(340,478) == HTBOTTOM);
+        CHECK(hit_window(340,32) == HTCLIENT);
+        // Exercise the synchronous paint path without showing a test window
+        // on the user's desktop or activating it.
+        BOOL cloak = TRUE;
+        const bool cloaked = SUCCEEDED(DwmSetWindowAttribute(w.hwnd_, 13, &cloak, sizeof(cloak)));
+        if (cloaked) ShowWindow(w.hwnd_, SW_SHOWNOACTIVATE);
+        for (int edge : {WMSZ_TOP,WMSZ_BOTTOM}) {
+            RECT proposed = outer;
+            CHECK(SendMessageW(w.hwnd_, WM_SIZING, edge, reinterpret_cast<LPARAM>(&proposed)));
+            CHECK(w.size_drag_);
+            for (int delta : {16, 44, -12, 0}) {
+                int dy = MulDiv(delta,dpi,96);
+                SetWindowPos(w.hwnd_, nullptr, outer.left, outer.top + (edge == WMSZ_TOP ? dy : 0),
+                    outer.right-outer.left, outer.bottom-outer.top + (edge == WMSZ_TOP ? -dy : dy),
+                    SWP_NOACTIVATE | SWP_NOZORDER);
+                RECT frame{}, editor{}, viewport{};
+                CHECK(GetWindowRect(w.hwnd_, &frame) && GetWindowRect(w.hwnd_input_, &editor));
+                CHECK(GetWindowRect(w.hwnd_chat_, &viewport));
+                CHECK(viewport.bottom < editor.top && editor.bottom < frame.bottom);
+                CHECK((edge == WMSZ_TOP ? frame.bottom == outer.bottom : frame.top == outer.top));
+                CHECK(w.shape_size_.cx == 0);
+                if (cloaked) {
+                    CHECK(!GetUpdateRect(w.hwnd_, nullptr, FALSE));
+                    CHECK(!GetUpdateRect(w.hwnd_chat_, nullptr, FALSE));
+                    CHECK(!GetUpdateRect(w.hwnd_input_, nullptr, FALSE));
+                }
+                draw();
+            }
+            SendMessageW(w.hwnd_, WM_EXITSIZEMOVE, 0, 0);
+            CHECK(!w.size_drag_ && w.shape_size_.cy == outer.bottom - outer.top);
+        }
+        if (cloaked) {
+            ShowWindow(w.hwnd_, SW_HIDE);
+            cloak = FALSE;
+            DwmSetWindowAttribute(w.hwnd_, 13, &cloak, sizeof(cloak));
+        }
         bool link = false;
         for (int y=0; y<150; ++y) {
             CHECK(w.renderer_.HitTest(22,static_cast<float>(y),0).action != render::HitActionType::OpenUrl);
@@ -502,6 +544,25 @@ struct WindowTest {
         auto original = w.messages_;
         Message photo = original.front();
         photo.images.resize(1);
+        // A persisted image loads once across resizes, and reloads after the
+        // device cache is dropped. The message itself never retains the bytes.
+        int reads = 0;
+        photo.images.front().base64_data.clear();
+        photo.load_images = [&] {
+            ++reads;
+            return std::vector<ImageAttachment>{example};
+        };
+        w.messages_ = {photo};
+        w.renderer_.InvalidateLayout();
+        draw();
+        resize(540);
+        draw();
+        CHECK(reads == 1 && w.renderer_.cache_.front().thumbnails.front().brush);
+        w.renderer_.ReleaseDeviceResources();
+        CHECK(!w.renderer_.fmt_body_ && w.renderer_.math_fmt_cache_.empty());
+        resize(480);
+        draw();
+        CHECK(reads == 2 && w.messages_[0].images.front().base64_data.empty());
         w.messages_.assign(24, photo);
         draw();
         CHECK(w.renderer_.cache_.front().thumbnails.front().brush);
@@ -543,6 +604,7 @@ struct WindowTest {
         w.messages_.back().error_message = "连接中断";
         draw();
         w.StartNewConversation(false);
+        CHECK(!w.renderer_.RenderTarget());
         CHECK(w.compact_ && !w.capture_state_.HasAnyAttachment() && !GetWindowTextLengthW(w.hwnd_input_));
         // Keep just the newest replacement even when the UI outpaces compression.
         platform::ScopedWindowDC dc(nullptr);

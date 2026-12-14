@@ -1,6 +1,7 @@
 #pragma once
 
 #include <cstdint>
+#include <functional>
 #include <string>
 #include <vector>
 
@@ -55,6 +56,9 @@ struct Message {
     std::string server_tool_calls_json;
     std::vector<Citation> citations;
     std::vector<ImageAttachment> images;
+    // Persisted messages may keep only dimensions and MIME types in memory.
+    // The loader owns its read connection, independent of the UI lifetime.
+    std::function<std::vector<ImageAttachment>()> load_images;
     UsageStats usage;
     MessageStatus status = MessageStatus::Complete;
     std::string error_message;
@@ -78,6 +82,7 @@ struct AppSettings {
     bool autostart = false;
     bool thinking_enabled = false;
     bool web_search_enabled = false;
+    bool low_detail_history_images = false;
     bool auto_capture_enabled = true;    // Default ON: auto-capture full screen on wake
     bool capture_notice_shown = false;   // Preserved for compatibility with earlier versions.
     int window_width = 680;

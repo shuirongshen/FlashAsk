@@ -25,9 +25,11 @@ constexpr int kIdHotkeyCombo = 1004;
 constexpr int kIdThemeCombo = 1005;
 constexpr int kIdAutostartChk = 1006;
 constexpr int kIdClearHistBtn = 1007;
+constexpr int kIdHistoryImageDetailChk = 1008;
 constexpr int kIdSaveBtn = IDOK;
 constexpr int kIdCancelBtn = IDCANCEL;
 constexpr wchar_t kAutostartLabel[] = L"登录 Windows 后在托盘启动";
+constexpr wchar_t kHistoryImageDetailLabel[] = L"旧图片用低精度识别（最近两条带图消息除外）";
 
 struct HotkeyPreset {
     uint32_t mods;
@@ -54,12 +56,13 @@ struct DialogState {
     HWND combo_hotkey = nullptr;
     HWND combo_theme = nullptr;
     HWND chk_autostart = nullptr;
+    HWND chk_history_image_detail = nullptr;
     HFONT font = nullptr;
     HBRUSH bg_brush = nullptr;
     HBRUSH input_brush = nullptr;
 };
 
-void DrawDarkAutostartCheckbox(const DialogState& state, const NMCUSTOMDRAW& draw) {
+void DrawDarkCheckbox(const DialogState& state, const NMCUSTOMDRAW& draw, const wchar_t* label) {
     int saved = SaveDC(draw.hdc);
     if (!saved) return;
     FillRect(draw.hdc, &draw.rc, state.bg_brush);
@@ -80,11 +83,11 @@ void DrawDarkAutostartCheckbox(const DialogState& state, const NMCUSTOMDRAW& dra
     SetBkMode(draw.hdc, TRANSPARENT);
     SetTextColor(draw.hdc, ToColorRef(draw.uItemState & CDIS_DISABLED
                                         ? state.palette.text_secondary : state.palette.text_primary));
-    DrawTextW(draw.hdc, kAutostartLabel, -1, &text, DT_LEFT | DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX);
+    DrawTextW(draw.hdc, label, -1, &text, DT_LEFT | DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX);
     if ((draw.uItemState & CDIS_FOCUS) &&
         !(SendMessageW(draw.hdr.hwndFrom, WM_QUERYUISTATE, 0, 0) & UISF_HIDEFOCUS)) {
         SIZE extent{};
-        GetTextExtentPoint32W(draw.hdc, kAutostartLabel, ARRAYSIZE(kAutostartLabel) - 1, &extent);
+        GetTextExtentPoint32W(draw.hdc, label, lstrlenW(label), &extent);
         int text_top = text.top + (text.bottom - text.top - extent.cy) / 2;
         RECT focus{text.left - 1, text_top - 1, text.left + extent.cx + 1, text_top + extent.cy + 1};
         DrawFocusRect(draw.hdc, &focus);
@@ -125,10 +128,12 @@ LRESULT CALLBACK SettingsWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             break;
         case WM_NOTIFY: {
             const auto* header = reinterpret_cast<const NMHDR*>(lp);
-            if (st && st->palette.is_dark && header->hwndFrom == st->chk_autostart && header->code == NM_CUSTOMDRAW) {
+            if (st && st->palette.is_dark && header->code == NM_CUSTOMDRAW &&
+                (header->hwndFrom == st->chk_autostart || header->hwndFrom == st->chk_history_image_detail)) {
                 const auto& draw = *reinterpret_cast<const NMCUSTOMDRAW*>(lp);
                 if (draw.dwDrawStage == CDDS_PREPAINT) {
-                    DrawDarkAutostartCheckbox(*st, draw);
+                    DrawDarkCheckbox(*st, draw, header->hwndFrom == st->chk_autostart
+                        ? kAutostartLabel : kHistoryImageDetailLabel);
                     return CDRF_SKIPDEFAULT;
                 }
             }
@@ -221,6 +226,8 @@ LRESULT CALLBACK SettingsWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
 
                 bool autostart = (SendMessageW(st->chk_autostart, BM_GETCHECK, 0, 0) == BST_CHECKED);
                 st->result.settings.autostart = autostart;
+                st->result.settings.low_detail_history_images =
+                    SendMessageW(st->chk_history_image_detail, BM_GETCHECK, 0, 0) == BST_CHECKED;
                 if (autostart != platform::IsAutostartEnabled() && !platform::SetAutostartEnabled(autostart)) {
                     st->result.settings.autostart = platform::IsAutostartEnabled();
                     MessageBoxW(hwnd, L"开机启动设置未能更改。", L"FlashAsk", MB_ICONWARNING);
@@ -285,7 +292,7 @@ SettingsResult ShowSettingsDialog(HWND parent, const AppSettings& current_settin
     auto S = [dpi](int v) { return MulDiv(v, static_cast<int>(dpi), 96); };
 
     int w = S(440);
-    int h = S(352);
+    int h = S(380);
     RECT pr{};
     if (parent && GetWindowRect(parent, &pr)) {
         pr.left = pr.left + ((pr.right - pr.left) - w) / 2;
@@ -383,6 +390,15 @@ SettingsResult ShowSettingsDialog(HWND parent, const AppSettings& current_settin
                                      S(18), y, S(390), S(22), dlg, reinterpret_cast<HMENU>(static_cast<intptr_t>(kIdAutostartChk)), hinst, nullptr);
     set_font(st.chk_autostart);
     SendMessageW(st.chk_autostart, BM_SETCHECK, platform::IsAutostartEnabled() ? BST_CHECKED : BST_UNCHECKED, 0);
+    y += S(28);
+
+    st.chk_history_image_detail = CreateWindowW(L"BUTTON", kHistoryImageDetailLabel,
+        WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_AUTOCHECKBOX,
+        S(18), y, S(390), S(22), dlg,
+        reinterpret_cast<HMENU>(static_cast<intptr_t>(kIdHistoryImageDetailChk)), hinst, nullptr);
+    set_font(st.chk_history_image_detail);
+    SendMessageW(st.chk_history_image_detail, BM_SETCHECK,
+                 current_settings.low_detail_history_images ? BST_CHECKED : BST_UNCHECKED, 0);
     y += S(38);
 
     HWND note = CreateWindowW(L"STATIC", L"发送时，问题和相关截图会提交给 DeepSeek，并保存在本机。",

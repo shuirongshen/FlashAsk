@@ -152,6 +152,13 @@ bool ChatRenderer::InitializeFactories() {
 }
 
 void ChatRenderer::ReleaseDeviceResources() {
+    fmt_body_.Reset();
+    fmt_small_.Reset();
+    fmt_code_.Reset();
+    fmt_heading1_.Reset();
+    fmt_heading2_.Reset();
+    fmt_math_.Reset();
+    math_fmt_cache_.clear();
     brush_text_.Reset();
     brush_secondary_.Reset();
     brush_thinking_text_.Reset();
@@ -207,7 +214,7 @@ bool ChatRenderer::EnsureDeviceResources(HWND hwnd) {
         static_cast<UINT32>(std::max<LONG>(1, rc.right - rc.left)),
         static_cast<UINT32>(std::max<LONG>(1, rc.bottom - rc.top)));
 
-    D2D1_RENDER_TARGET_PROPERTIES rt_props = D2D1::RenderTargetProperties();
+    D2D1_RENDER_TARGET_PROPERTIES rt_props = D2D1::RenderTargetProperties(D2D1_RENDER_TARGET_TYPE_SOFTWARE);
     rt_props.dpiX = 96.0f * dpi_scale_;
     rt_props.dpiY = 96.0f * dpi_scale_;
 
@@ -247,8 +254,9 @@ void ChatRenderer::Resize(HWND, UINT width_px, UINT height_px, float dpi_scale) 
     if (window_target_) {
         window_target_->SetDpi(96.0f * dpi_scale_, 96.0f * dpi_scale_);
         const auto current = window_target_->GetPixelSize();
-        if (current.width != width_px || current.height != height_px)
-            window_target_->Resize(D2D1::SizeU(std::max<UINT>(1, width_px), std::max<UINT>(1, height_px)));
+        if ((current.width != width_px || current.height != height_px) &&
+            FAILED(window_target_->Resize(D2D1::SizeU(std::max<UINT>(1, width_px), std::max<UINT>(1, height_px)))))
+            ReleaseDeviceResources();
     }
 }
 
@@ -872,7 +880,12 @@ float ChatRenderer::MeasureAndLayoutMessage(size_t index, const Message& msg, fl
                         entry.cached_width != content_w;
 
     if (need_rebuild) {
+        // Persisted attachments are immutable. A change in layout width only
+        // changes their destination rectangles, not the decoded bitmaps.
+        auto thumbnails = std::move(entry.thumbnails);
+        const bool reuse = msg.id > 0 && entry.msg_id == msg.id && thumbnails.size() == msg.images.size();
         entry = MessageLayoutCache{};
+        if (reuse) entry.thumbnails = std::move(thumbnails);
         entry.msg_id = msg.id;
         entry.status = msg.status;
         entry.has_citations = !msg.citations.empty();
@@ -1146,6 +1159,12 @@ void ChatRenderer::DrawMessage(size_t index, const Message& msg, float width, fl
     auto& entry = cache_[index];
 
     if (msg.role == MessageRole::User) {
+        std::vector<ImageAttachment> loaded;
+        if (msg.load_images && std::any_of(entry.thumbnails.begin(), entry.thumbnails.end(),
+                                          [](const auto& t) { return !t.attempted; })) {
+            loaded = msg.load_images();
+        }
+        const auto& images = msg.load_images ? loaded : msg.images;
         for (size_t k = 0; k < entry.thumbnails.size(); ++k) {
             auto& thumb = entry.thumbnails[k];
             auto rect = AtMessageTop(thumb.rect, top_y);
@@ -1153,20 +1172,19 @@ void ChatRenderer::DrawMessage(size_t index, const Message& msg, float width, fl
             if (!thumb.attempted) {
                 thumb.attempted = true;
                 const UINT limit = static_cast<UINT>(std::ceil(152 * std::min(1.5f, dpi_scale_)));
-                auto bitmap = CreateThumbnailFromBase64(msg.images[k].base64_data, limit, limit);
+                const std::string_view data = k < images.size() ? std::string_view(images[k].base64_data) : std::string_view{};
+                auto bitmap = CreateThumbnailFromBase64(data, limit, limit);
                 if (bitmap && SUCCEEDED(rt_->CreateBitmapBrush(bitmap.Get(), thumb.brush.Put()))) {
-                    // Crop only the preview. The photo opens at its original aspect ratio.
-                    auto size = bitmap->GetSize();
-                    float scale = std::max((rect.right - rect.left) / size.width,
-                                           (rect.bottom - rect.top) / size.height);
-                    thumb.transform = D2D1::Matrix3x2F::Scale(scale, scale);
-                    thumb.transform._31 = (rect.left + rect.right - size.width * scale) * 0.5f;
-                    thumb.transform._32 = (thumb.rect.top + thumb.rect.bottom - size.height * scale) * 0.5f;
+                    thumb.bitmap_size = bitmap->GetSize();
                 }
             }
             if (thumb.brush) {
-                auto transform = thumb.transform;
-                transform._32 += top_y;
+                const auto size = thumb.bitmap_size;
+                const float scale = std::max((rect.right - rect.left) / size.width,
+                                             (rect.bottom - rect.top) / size.height);
+                auto transform = D2D1::Matrix3x2F::Scale(scale, scale);
+                transform._31 = (rect.left + rect.right - size.width * scale) * 0.5f;
+                transform._32 = (rect.top + rect.bottom - size.height * scale) * 0.5f;
                 thumb.brush->SetTransform(transform);
                 rt_->FillRoundedRectangle(tile, thumb.brush.Get());
             } else {
@@ -1417,7 +1435,7 @@ bool ChatRenderer::Render(HWND hwnd,
         for (size_t i = 0; i < messages.size(); ++i) {
             auto& entry = cache_[i];
             // Keep nearby previews for reverse scrolling, but don't retain every decoded
-            // image ever visited. Image bytes and text layout stay available.
+            // image ever visited. A cache miss reloads only the visible row.
             if (!entry.thumbnails.empty() &&
                 (entry.top_y + entry.total_height < scroll_y - 2 * viewport_h_ ||
                  entry.top_y > scroll_y + 3 * viewport_h_)) {

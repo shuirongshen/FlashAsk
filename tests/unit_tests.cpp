@@ -179,6 +179,49 @@ void TestDeepSeekProtocolRequestAndRoundTrip() {
     EXPECT_EQ(j["messages"][1]["reasoning_content"].get<std::string>(), std::string("先看截图中的报错信息"));
     EXPECT_EQ(j["messages"][1]["server_tool_calls"][0]["signature"].get<std::string>(), std::string("abc"));
 
+    Message stopped;
+    stopped.role = MessageRole::Assistant;
+    stopped.status = MessageStatus::Aborted;
+    stopped.reasoning_content = "只有思考，没有回答";
+    const auto without_tools = nlohmann::json::parse(network::BuildChatRequestJson({u1, a1, stopped, u2}, {}));
+    EXPECT_TRUE(!without_tools.contains("tools"));
+    EXPECT_EQ(without_tools["messages"].size(), size_t{3});
+    EXPECT_TRUE(!without_tools["messages"][1].contains("reasoning_content"));
+    EXPECT_EQ(without_tools["messages"][1]["server_tool_calls"], j["messages"][1]["server_tool_calls"]);
+    EXPECT_EQ(without_tools["messages"][2]["content"].get<std::string>(), u2.content);
+
+    // With tools, reasoning from every prior turn is preserved even if the
+    // previous reply made no tool calls or the current turn disables thinking.
+    Message no_calls = a1;
+    no_calls.server_tool_calls_json.clear();
+    auto tools_without_thinking = opts;
+    tools_without_thinking.thinking_enabled = false;
+    const auto with_tools = nlohmann::json::parse(
+        network::BuildChatRequestJson({u1, no_calls, u2}, tools_without_thinking));
+    EXPECT_EQ(with_tools["messages"][1]["reasoning_content"].get<std::string>(), no_calls.reasoning_content);
+
+    const ImageAttachment large{"image/png", "QUJD", 1920, 1080, 3};
+    const ImageAttachment small{"image/png", "REVG", 320, 180, 3};
+    Message older = u1;
+    older.images = {large, small};
+    older.load_images = [large, small] { return std::vector<ImageAttachment>{large, small}; };
+    for (auto& attachment : older.images) attachment.base64_data.clear();
+    Message recent = u1;
+    recent.images = {large};
+    const std::vector<Message> history{older, a1, recent, a1, recent, a1, u2};
+    auto low_detail = opts;
+    low_detail.low_detail_history_images = true;
+    const auto economy = nlohmann::json::parse(network::BuildChatRequestJson(history, low_detail));
+    const auto standard = nlohmann::json::parse(network::BuildChatRequestJson(history, opts));
+    EXPECT_EQ(economy["messages"].size(), standard["messages"].size());
+    EXPECT_EQ(economy["messages"][0]["content"][1]["image_url"]["detail"].get<std::string>(), std::string("low"));
+    EXPECT_EQ(economy["messages"][0]["content"][2]["image_url"]["detail"].get<std::string>(), std::string("original"));
+    EXPECT_EQ(economy["messages"][0]["content"][1]["image_url"]["url"],
+              standard["messages"][0]["content"][1]["image_url"]["url"]);
+    for (size_t i = 1; i < history.size(); ++i) EXPECT_EQ(economy["messages"][i], standard["messages"][i]);
+    EXPECT_EQ(network::BuildChatRequestJson({older, a1, recent, u2}, low_detail),
+              network::BuildChatRequestJson({older, a1, recent, u2}, opts));
+
     std::string final_chunk = R"({
         "choices": [{
             "finish_reason": "stop",
@@ -289,6 +332,7 @@ void TestSqliteDatabaseAndCorruptionRecovery() {
         // Fresh install default: auto_capture_enabled MUST be true
         auto defaults = db.LoadSettings();
         EXPECT_EQ(defaults.auto_capture_enabled, true);
+        EXPECT_EQ(defaults.low_detail_history_images, false);
         EXPECT_EQ(defaults.capture_notice_shown, false);
 
         int64_t cid1 = db.CreateConversation("第一个对话");
@@ -299,6 +343,7 @@ void TestSqliteDatabaseAndCorruptionRecovery() {
         m1.conversation_id = cid1;
         m1.role = MessageRole::User;
         m1.content = "你好 DeepSeek";
+        m1.images = {{"image/png", "QUJD", 640, 360, 3}, {"image/jpeg", "REVG", 100, 120, 3}};
         m1.id = db.InsertMessage(m1);
         EXPECT_TRUE(m1.id > 0);
 
@@ -315,6 +360,18 @@ void TestSqliteDatabaseAndCorruptionRecovery() {
         auto msgs = db.GetMessages(cid1);
         EXPECT_EQ(msgs.size(), size_t{2});
         EXPECT_EQ(msgs[1].status, MessageStatus::Aborted);
+        auto deferred = db.GetRecentMessages(cid1, 200, true);
+        EXPECT_TRUE(deferred[0].load_images && deferred[0].images.size() == 2);
+        EXPECT_TRUE(deferred[0].images[1].base64_data.empty());
+        EXPECT_EQ(deferred[0].images[0].width, 640);
+        const auto original = network::BuildChatRequestJson(msgs, {});
+        EXPECT_TRUE(!original.empty());
+        EXPECT_EQ(network::BuildChatRequestJson(deferred, {}), original);
+        std::atomic<bool> cancelled{true};
+        EXPECT_TRUE(network::BuildChatRequestJson(deferred, {}, &cancelled).empty());
+        db.DeferImages(msgs[0]);
+        EXPECT_TRUE(msgs[0].images.front().base64_data.empty());
+        EXPECT_EQ(network::BuildChatRequestJson(msgs, {}), original);
 
         auto page = db.ListConversations(1, 0);
         EXPECT_EQ(page.size(), size_t{1});
@@ -327,6 +384,7 @@ void TestSqliteDatabaseAndCorruptionRecovery() {
         s.dark_theme = true;
         s.thinking_enabled = true;
         s.auto_capture_enabled = false;
+        s.low_detail_history_images = true;
         s.capture_notice_shown = true;
         s.window_width = 720;
         EXPECT_TRUE(db.SaveSettings(s));
@@ -334,11 +392,17 @@ void TestSqliteDatabaseAndCorruptionRecovery() {
         EXPECT_EQ(loaded.dark_theme, true);
         EXPECT_EQ(loaded.thinking_enabled, true);
         EXPECT_EQ(loaded.auto_capture_enabled, false);
+        EXPECT_EQ(loaded.low_detail_history_images, true);
         EXPECT_EQ(loaded.capture_notice_shown, true);
         EXPECT_EQ(loaded.window_width, 720);
 
         db.ShrinkMemory();
         db.Close();
+        // An in-flight request owns the reader even after the main window closes.
+        EXPECT_EQ(network::BuildChatRequestJson(deferred, {}), original);
+        EXPECT_TRUE(db.Open(tmp.string()));
+        EXPECT_TRUE(db.DeleteMessage(m1.id));
+        EXPECT_TRUE(network::BuildChatRequestJson(deferred, {}).empty());
     }
 
     // Corrupt DB file and verify auto-quarantine + recovery

@@ -112,6 +112,7 @@ Database::~Database() {
 }
 
 void Database::Close() {
+    image_reader_.reset();
     if (db_) {
         sqlite3_close_v2(db_);
         db_ = nullptr;
@@ -379,7 +380,7 @@ std::vector<ConversationSummary> Database::SearchConversations(const std::string
 }
 
 int64_t Database::InsertMessage(const Message& msg) {
-    if (!db_) return 0;
+    if (!db_ || msg.load_images) return 0;
     int64_t now = msg.created_at > 0 ? msg.created_at : NowUnixSeconds();
     std::string citations_json = SerializeCitations(msg.citations);
     std::string images_json = SerializeImages(msg.images);
@@ -403,7 +404,9 @@ int64_t Database::InsertMessage(const Message& msg) {
     sqlite3_bind_text(sg.stmt, 5, msg.server_tool_calls_json.c_str(),
                       static_cast<int>(msg.server_tool_calls_json.size()), SQLITE_TRANSIENT);
     sqlite3_bind_text(sg.stmt, 6, citations_json.c_str(), static_cast<int>(citations_json.size()), SQLITE_TRANSIENT);
-    sqlite3_bind_text(sg.stmt, 7, images_json.c_str(), static_cast<int>(images_json.size()), SQLITE_TRANSIENT);
+    // images_json outlives sg and is never modified while the statement exists.
+    if (sqlite3_bind_text(sg.stmt, 7, images_json.c_str(), static_cast<int>(images_json.size()), SQLITE_STATIC) != SQLITE_OK)
+        return 0;
     sqlite3_bind_int64(sg.stmt, 8, msg.usage.prompt_tokens);
     sqlite3_bind_int64(sg.stmt, 9, msg.usage.completion_tokens);
     sqlite3_bind_int64(sg.stmt, 10, msg.usage.total_tokens);
@@ -481,7 +484,37 @@ bool Database::DeleteMessage(int64_t message_id) {
     return sqlite3_step(sg.stmt) == SQLITE_DONE;
 }
 
-std::vector<Message> Database::GetMessages(int64_t conversation_id, int limit, int offset) const {
+void Database::DeferImages(Message& m) const {
+    if (!db_ || m.id <= 0 || m.images.empty() || m.load_images || path_ == ":memory:") return;
+    auto reader = image_reader_.lock();
+    if (!reader) {
+        sqlite3* raw = nullptr;
+        const int flags = SQLITE_OPEN_READONLY | SQLITE_OPEN_FULLMUTEX;
+        if (sqlite3_open_v2(path_.c_str(), &raw, flags, nullptr) != SQLITE_OK) {
+            sqlite3_close_v2(raw);
+            return; // Keep the resident data if a separate reader is unavailable.
+        }
+        reader.reset(raw, sqlite3_close_v2);
+        sqlite3_exec(raw, "PRAGMA cache_size=-256;", nullptr, nullptr, nullptr);
+        image_reader_ = reader;
+    }
+    m.load_images = [reader, id=m.id, conv=m.conversation_id]() -> std::vector<ImageAttachment> {
+        std::string raw;
+        {
+            StmtGuard sg;
+            const char* sql = "SELECT images_json FROM messages WHERE id=? AND conversation_id=?";
+            if (sqlite3_prepare_v2(reader.get(), sql, -1, &sg.stmt, nullptr) != SQLITE_OK) return {};
+            sqlite3_bind_int64(sg.stmt, 1, id);
+            sqlite3_bind_int64(sg.stmt, 2, conv);
+            if (sqlite3_step(sg.stmt) != SQLITE_ROW) return {};
+            raw = ColumnText(sg.stmt, 0);
+        }
+        return DeserializeImages(raw);
+    };
+    for (auto& img : m.images) std::string{}.swap(img.base64_data);
+}
+
+std::vector<Message> Database::GetMessages(int64_t conversation_id, int limit, int offset, bool defer_images) const {
     std::vector<Message> out;
     if (!db_) return out;
     StmtGuard sg;
@@ -509,6 +542,7 @@ std::vector<Message> Database::GetMessages(int64_t conversation_id, int limit, i
         m.server_tool_calls_json = ColumnText(sg.stmt, 5);
         m.citations = DeserializeCitations(ColumnText(sg.stmt, 6));
         m.images = DeserializeImages(ColumnText(sg.stmt, 7));
+        if (defer_images) DeferImages(m);
         m.usage.prompt_tokens = sqlite3_column_int64(sg.stmt, 8);
         m.usage.completion_tokens = sqlite3_column_int64(sg.stmt, 9);
         m.usage.total_tokens = sqlite3_column_int64(sg.stmt, 10);
@@ -525,7 +559,7 @@ std::vector<Message> Database::GetMessages(int64_t conversation_id, int limit, i
     return out;
 }
 
-std::vector<Message> Database::GetRecentMessages(int64_t conversation_id, int limit) const {
+std::vector<Message> Database::GetRecentMessages(int64_t conversation_id, int limit, bool defer_images) const {
     if (!db_ || limit <= 0) return {};
     StmtGuard sg;
     if (sqlite3_prepare_v2(db_, "SELECT COUNT(*) FROM messages WHERE conversation_id=?;",
@@ -533,7 +567,7 @@ std::vector<Message> Database::GetRecentMessages(int64_t conversation_id, int li
     sqlite3_bind_int64(sg.stmt, 1, conversation_id);
     if (sqlite3_step(sg.stmt) != SQLITE_ROW) return {};
     int offset = std::max(0, sqlite3_column_int(sg.stmt, 0) - limit);
-    return GetMessages(conversation_id, limit, offset);
+    return GetMessages(conversation_id, limit, offset, defer_images);
 }
 
 int Database::RecoverInterruptedStreams() {
@@ -565,6 +599,7 @@ AppSettings Database::LoadSettings() const {
             else if (k == "autostart") s.autostart = (v == "1");
             else if (k == "thinking_enabled") s.thinking_enabled = (v == "1");
             else if (k == "web_search_enabled") s.web_search_enabled = (v == "1");
+            else if (k == "low_detail_history_images") s.low_detail_history_images = (v == "1");
             else if (k == "auto_capture_enabled") s.auto_capture_enabled = (v == "1");
             else if (k == "capture_notice_shown") s.capture_notice_shown = (v == "1");
             else if (k == "window_width") s.window_width = std::clamp(std::stoi(v), 480, 1600);
@@ -596,6 +631,7 @@ bool Database::SaveSettings(const AppSettings& s) {
               put("autostart", s.autostart ? "1" : "0") &&
               put("thinking_enabled", s.thinking_enabled ? "1" : "0") &&
               put("web_search_enabled", s.web_search_enabled ? "1" : "0") &&
+              put("low_detail_history_images", s.low_detail_history_images ? "1" : "0") &&
               put("auto_capture_enabled", s.auto_capture_enabled ? "1" : "0") &&
               put("capture_notice_shown", s.capture_notice_shown ? "1" : "0") &&
               put("window_width", std::to_string(s.window_width)) &&

@@ -36,10 +36,22 @@ int64_t SafeJsonInt64(const json& obj, const char* key, int64_t fallback = 0) {
     return fallback;
 }
 
+// Keep the two most recent image-bearing user messages sharp for follow-ups
+// and comparisons. Text-only turns do not age out the screenshots.
+size_t OriginalImageDetailFrom(const std::vector<Message>& history) {
+    int remaining = 2;
+    for (size_t i = history.size(); i > 0; --i) {
+        const auto& msg = history[i - 1];
+        if (msg.role == MessageRole::User && !msg.images.empty() && --remaining == 0) return i - 1;
+    }
+    return 0;
+}
+
 }  // namespace
 
 std::string BuildChatRequestJson(const std::vector<Message>& history,
-                                 const ChatRequestOptions& options) {
+                                 const ChatRequestOptions& options,
+                                 const std::atomic<bool>* cancelled) {
     json req;
     req["model"] = kDeepSeekModel;
     req["stream"] = true;
@@ -53,16 +65,16 @@ std::string BuildChatRequestJson(const std::vector<Message>& history,
         });
     }
 
-    json messages = json::array();
-    for (const auto& msg : history) {
-        // Skip empty failed/aborted assistant stubs without content
-        if (msg.role == MessageRole::Assistant &&
-            msg.content.empty() &&
-            msg.reasoning_content.empty() &&
-            msg.server_tool_calls_json.empty()) {
-            continue;
-        }
-
+    // Emit one message at a time. Only the final HTTP body scales with the
+    // entire image history, not a second JSON tree of all data URLs.
+    std::string body = req.dump();
+    body.pop_back();
+    body += R"(,"messages":[)";
+    bool first = true;
+    const size_t original_from = options.low_detail_history_images ? OriginalImageDetailFrom(history) : 0;
+    for (size_t i = 0; i < history.size(); ++i) {
+        if (cancelled && cancelled->load(std::memory_order_relaxed)) return {};
+        const auto& msg = history[i];
         json jmsg;
         if (msg.role == MessageRole::System) {
             jmsg["role"] = "system";
@@ -79,14 +91,22 @@ std::string BuildChatRequestJson(const std::vector<Message>& history,
                         {"text", utf8::Sanitize(msg.content)}
                     });
                 }
-                for (const auto& img : msg.images) {
+                std::vector<ImageAttachment> loaded;
+                if (msg.load_images) {
+                    loaded = msg.load_images();
+                    if (loaded.size() != msg.images.size()) return {};
+                }
+                for (const auto& img : msg.load_images ? loaded : msg.images) {
+                    if (msg.load_images && img.base64_data.empty()) return {};
                     if (img.base64_data.empty()) continue;
                     std::string mime = img.mime_type.empty() ? "image/png" : img.mime_type;
+                    const bool low_detail = i < original_from && img.width > 0 && img.height > 0 &&
+                                            static_cast<int64_t>(img.width) * img.height > 512LL * 512;
                     parts.push_back({
                         {"type", "image_url"},
                         {"image_url", {
                             {"url", "data:" + mime + ";base64," + img.base64_data},
-                            {"detail", "original"}
+                            {"detail", low_detail ? "low" : "original"}
                         }}
                     });
                 }
@@ -99,11 +119,9 @@ std::string BuildChatRequestJson(const std::vector<Message>& history,
             jmsg["role"] = "assistant";
             jmsg["content"] = utf8::Sanitize(msg.content);
 
-            // Per DeepSeek official docs:
-            // When tools are present in the request, historical reasoning_content MUST be passed back.
-            // Passing reasoning_content when tools are absent is safely ignored by the API,
-            // so preserving it whenever non-empty guarantees full compliance across toggled turns.
-            if (!msg.reasoning_content.empty()) {
+            // DeepSeek ignores previous reasoning without tools. Keep it in
+            // local history so it can be replayed when tools are enabled again.
+            if (options.web_search_enabled && !msg.reasoning_content.empty()) {
                 jmsg["reasoning_content"] = utf8::Sanitize(msg.reasoning_content);
             }
 
@@ -115,12 +133,17 @@ std::string BuildChatRequestJson(const std::vector<Message>& history,
                     jmsg["server_tool_calls"] = std::move(parsed);
                 }
             }
+            // A stopped reply may contain only reasoning.
+            if (msg.content.empty() && !jmsg.contains("reasoning_content") &&
+                !jmsg.contains("server_tool_calls")) continue;
         }
-        messages.push_back(std::move(jmsg));
+        if (!first) body += ',';
+        first = false;
+        body += jmsg.dump(-1, ' ', false, json::error_handler_t::replace);
     }
 
-    req["messages"] = std::move(messages);
-    return req.dump(-1, ' ', false, json::error_handler_t::replace);
+    body += "]}";
+    return body;
 }
 
 StreamDelta ParseStreamChunk(std::string_view sse_data) {

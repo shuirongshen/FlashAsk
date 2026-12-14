@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.22)
-project(FlashAsk VERSION 1.2.8 LANGUAGES C CXX)
+project(FlashAsk VERSION 1.2.9 LANGUAGES C CXX)
 
 if(MSVC)
     # Prefer code size in the portable build, without conflicting /O flags.

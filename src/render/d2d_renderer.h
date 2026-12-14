@@ -167,7 +167,7 @@ private:
     struct Thumbnail {
         D2D1_RECT_F rect{};  // relative to message top
         platform::ComPtr<ID2D1BitmapBrush> brush;
-        D2D1_MATRIX_3X2_F transform{};
+        D2D1_SIZE_F bitmap_size{};
         bool attempted = false;
     };
 

@@ -115,9 +115,16 @@ void WinHttpClient::WorkerLoop(std::shared_ptr<StreamContext> ctx,
     try {
 #ifdef _WIN32
         if (ctx->cancelled.load()) { finish(true); return; }
-        std::string request_body = BuildChatRequestJson(history, options);
+        std::string request_body = BuildChatRequestJson(history, options, &ctx->cancelled);
         history.clear();
         if (ctx->cancelled.load()) { finish(true); return; }
+        if (request_body.empty()) {
+            ApiError err;
+            err.user_friendly_message = "无法读取历史图片，本次未发送";
+            if (callbacks.on_error) callbacks.on_error(gen, err);
+            finish(false);
+            return;
+        }
         HINTERNET raw_session = WinHttpOpen(
             L"FlashAsk/1.1 (Windows Native)",
             WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY,

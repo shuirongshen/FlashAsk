@@ -319,7 +319,7 @@ void MainWindow::UpdateButtonStates() {
     }
     if (visible_) {
         InvalidateRect(hwnd_, nullptr, FALSE);
-        if (!GetWindowTextLengthW(hwnd_input_)) InvalidateRect(hwnd_input_, nullptr, TRUE);
+        if (!size_drag_ && !GetWindowTextLengthW(hwnd_input_)) InvalidateRect(hwnd_input_, nullptr, TRUE);
     }
 }
 
@@ -398,8 +398,13 @@ void MainWindow::LayoutControls() {
         GetWindowRect(child, &current);
         MapWindowPoints(nullptr, hwnd_, reinterpret_cast<POINT*>(&current), 2);
         const RECT next{x, y, x + width, y + height};
-        if (!EqualRect(&current, &next))
-            SetWindowPos(child, nullptr, x, y, width, height, SWP_NOZORDER | SWP_NOACTIVATE);
+        if (!EqualRect(&current, &next)) {
+            // During sizing, paint only after all children and the chat target
+            // have their final bounds. Never blit the old editor over the chat.
+            UINT flags = SWP_NOZORDER | SWP_NOACTIVATE;
+            if (size_drag_) flags |= SWP_NOREDRAW | SWP_NOCOPYBITS;
+            SetWindowPos(child, nullptr, x, y, width, height, flags);
+        }
     };
     float W = rc.right / scale, H = rc.bottom / scale;
     if (W <= 0 || H <= 0) return;
@@ -427,15 +432,20 @@ void MainWindow::LayoutControls() {
         add(Id::NewChat, nav_x, toolbar_y, 28, 32, L"新对话，保留当前草稿 (Ctrl+N)");
     }
 
-    ShowWindow(hwnd_sidebar_search_, sidebar_open_ ? SW_SHOWNA : SW_HIDE);
-    ShowWindow(hwnd_sidebar_list_, sidebar_open_ && !history_items_.empty() ? SW_SHOWNA : SW_HIDE);
-    ShowWindow(hwnd_input_, sidebar_open_ ? SW_HIDE : SW_SHOWNA);
+    auto show = [](HWND child, bool wanted) {
+        if (((GetWindowLongW(child, GWL_STYLE) & WS_VISIBLE) != 0) != wanted)
+            ShowWindow(child, wanted ? SW_SHOWNA : SW_HIDE);
+    };
+    show(hwnd_sidebar_search_, sidebar_open_);
+    show(hwnd_sidebar_list_, sidebar_open_ && !history_items_.empty());
+    show(hwnd_input_, !sidebar_open_);
     bool reading = !sidebar_open_ && !messages_.empty();
-    ShowWindow(hwnd_chat_, reading ? SW_SHOWNA : SW_HIDE);
+    show(hwnd_chat_, reading);
     if (sidebar_open_) {
-        sidebar_search_rect_ = D2D1::RectF(18, 12, W-18, 50);
-        place(hwnd_sidebar_search_, P(32), P(20), P(W-64), P(22));
-        place(hwnd_sidebar_list_, P(18), P(59), P(W-36), P(std::max(1.f, toolbar_y - 65)));
+        sidebar_search_rect_ = D2D1::RectF(18, drag_strip_dip_, W-18, drag_strip_dip_+38);
+        place(hwnd_sidebar_search_, P(32), P(drag_strip_dip_+8), P(W-64), P(22));
+        place(hwnd_sidebar_list_, P(18), P(drag_strip_dip_+47), P(W-36),
+              P(std::max(1.f, toolbar_y - drag_strip_dip_ - 53)));
     } else {
         const bool room_for_attachments = capture_state_.HasAnyAttachment() || hold_attachment_space_;
         float top = reading ? bottom - 114 - (room_for_attachments ? 42 : 0) : 0.0f;
@@ -445,11 +455,11 @@ void MainWindow::LayoutControls() {
             place(hwnd_chat_, 1, P(drag_strip_dip_), rc.right-2, h);
             renderer_.Resize(hwnd_chat_, rc.right-2, h, scale);
         }
-        float edit_top = top + 14;
+        float edit_top = reading ? top + 14 : drag_strip_dip_;
         if (capture_state_.HasAnyAttachment()) {
             const auto& state = capture_state_;
             size_t n = state.ImageCount() + (state.IsEncoding() ? 1 : 0);
-            float sx = reading ? 25.0f : 16.0f, sy = top + 12;
+            float sx = reading ? 25.0f : 16.0f, sy = reading ? top + 12 : drag_strip_dip_;
             float slot = std::min(n == 1 ? 171.f : 113.f, (W - 56 - static_cast<float>(n - 1)*5) / static_cast<float>(n));
             for (size_t i=0; i<n; ++i) {
                 attachment_slots_.push_back(D2D1::RectF(sx, sy, sx+slot, sy+34));
@@ -527,7 +537,7 @@ bool MainWindow::EnsureChromeResources() {
     float scale = static_cast<float>(dpi) / 96.0f;
 
     D2D1_RENDER_TARGET_PROPERTIES rt_props = D2D1::RenderTargetProperties(
-        D2D1_RENDER_TARGET_TYPE_DEFAULT,
+        D2D1_RENDER_TARGET_TYPE_SOFTWARE,
         D2D1::PixelFormat(DXGI_FORMAT_B8G8R8A8_UNORM, D2D1_ALPHA_MODE_IGNORE),
         96.0f * scale,
         96.0f * scale,
@@ -544,6 +554,8 @@ bool MainWindow::EnsureChromeResources() {
 
 void MainWindow::ReleaseChromeResources() {
     chrome_rt_.Reset();
+    chrome_fmt_small_.Reset();
+    stroke_round_.Reset();
 }
 
 void MainWindow::DrawVectorIcon(const ChromeButton& btn, ID2D1Brush* brush) {
@@ -625,8 +637,16 @@ void MainWindow::PaintChrome(HDC dc, const RECT& rc) {
 
     UINT dpi = platform::GetWindowDpiSafe(hwnd_);
     float scale = static_cast<float>(dpi) / 96.0f;
+    // The viewport owns its own surface. Limit the chrome backing bitmap to
+    // the composer so it stays the same size during vertical resize.
+    RECT band = rc;
+    if (!compact_ && !sidebar_open_ && composer_rect_.top > drag_strip_dip_) {
+        band.top = static_cast<LONG>(std::floor(composer_rect_.top * scale));
+        RECT above{0, 0, rc.right, band.top};
+        FillRect(dc, &above, bg_brush_);
+    }
     chrome_rt_->SetDpi(96.0f * scale, 96.0f * scale);
-    if (FAILED(chrome_rt_->BindDC(dc, &rc))) {
+    if (FAILED(chrome_rt_->BindDC(dc, &band))) {
         ReleaseChromeResources();
         paint_background();
         return;
@@ -647,7 +667,7 @@ void MainWindow::PaintChrome(HDC dc, const RECT& rc) {
         auto fmt = chrome_fmt_small_.Get();
         if (fmt && !s.empty() && r.right > r.left)
             chrome_rt_->DrawText(s.data(), static_cast<UINT32>(s.size()), fmt, r, ink(color),
-                                 D2D1_DRAW_TEXT_OPTIONS_CLIP);
+                                 D2D1_DRAW_TEXT_OPTIONS_CLIP | D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT);
     };
     auto fill = [&](D2D1_RECT_F r, float corner, uint32_t rgb) {
         chrome_rt_->FillRoundedRectangle(D2D1::RoundedRect(r,corner,corner), ink(rgb));
@@ -655,12 +675,13 @@ void MainWindow::PaintChrome(HDC dc, const RECT& rc) {
     const auto& p = palette_;
     const uint32_t on_accent = p.bg_window;
     chrome_rt_->BeginDraw();
+    chrome_rt_->SetTransform(D2D1::Matrix3x2F::Translation(0, -band.top / scale));
     chrome_rt_->Clear(ToD2DColor(p.bg_window));
 
     if (sidebar_open_) {
         fill(sidebar_search_rect_, 10, p.bg_input);
         if (history_items_.empty())
-            label(L"没有匹配的对话", {22,59,W-18,97}, p.text_secondary);
+            label(L"没有匹配的对话", {22,drag_strip_dip_+47,W-18,drag_strip_dip_+85}, p.text_secondary);
     } else {
         if (!compact_) fill(composer_rect_, 14, p.bg_input);
         for (size_t i=0; i<attachment_slots_.size(); ++i) {
@@ -710,6 +731,15 @@ void MainWindow::PaintChrome(HDC dc, const RECT& rc) {
         ReleaseChromeResources();
         paint_background();
         return;
+    }
+    // The full strip is draggable. The dots only mark its centre.
+    RECT grip{0, MulDiv(4,dpi,96), rc.right, MulDiv(static_cast<int>(drag_strip_dip_),dpi,96)};
+    if (int saved = SaveDC(dc)) {
+        SelectObject(dc, edit_font_);
+        SetTextColor(dc, ToColorRef(p.icon_muted));
+        SetBkMode(dc, TRANSPARENT);
+        DrawTextW(dc, L"•\u2009•\u2009•", -1, &grip, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
+        RestoreDC(dc, saved);
     }
     if (thumb_bitmap_ && !attachment_slots_.empty() &&
         capture_state_.HasAutoCapture() && attachment_slots_[0].right-attachment_slots_[0].left >= 110) {
@@ -1038,6 +1068,7 @@ void MainWindow::HideToTray() {
     // Release render targets without forcing Windows to evict the hot working set.
     ReleaseChromeResources();
     renderer_.ReleaseDeviceResources();
+    for (auto& msg : messages_) db_.DeferImages(msg);
     db_.ShrinkMemory();
 
 }
@@ -1097,7 +1128,7 @@ void MainWindow::StartNewConversation(bool keep_draft) {
     scroll_y_ = 0;
     pending_scroll_to_msg_ = -1;
     auto_scroll_ = true;
-    renderer_.InvalidateLayout();
+    renderer_.ReleaseDeviceResources();
     if (!keep_draft) {
         SetWindowTextW(hwnd_input_, L"");
         ClearPendingImage();
@@ -1169,7 +1200,7 @@ void MainWindow::LoadConversation(int64_t id) {
     if (id <= 0) return;
     if (id != active_conv_id_) {
         StopStreaming();
-        auto rows = db_.GetRecentMessages(id, 200);
+        auto rows = db_.GetRecentMessages(id, 200, true);
         active_conv_id_ = id;
         messages_ = std::move(rows);
         scroll_y_ = 0;
@@ -1297,6 +1328,8 @@ void MainWindow::SendCurrentInput() {
     user_msg.images = capture_state_.ReadyImages();
     user_msg.id = db_.InsertMessage(user_msg);
     if (!user_msg.id) { notice_ = L"保存失败"; UpdateButtonStates(); return; }
+    // Keep the new attachment hot for the first thumbnail and request only.
+    for (auto& msg : messages_) db_.DeferImages(msg);
     messages_.push_back(std::move(user_msg));
     notice_.clear();
     SetWindowTextW(hwnd_input_, L"");
@@ -1368,6 +1401,7 @@ void MainWindow::StartStreamForCurrentConversation() {
     network::ChatRequestOptions opts;
     opts.thinking_enabled = settings_.thinking_enabled;
     opts.web_search_enabled = settings_.web_search_enabled;
+    opts.low_detail_history_images = settings_.low_detail_history_images;
 
     network::StreamCallbacks cb;
     cb.on_delta = [bridge](uint64_t gen, const network::StreamDelta& d) {
@@ -1731,7 +1765,15 @@ LRESULT CALLBACK MainWindow::ChatViewportProc(HWND hwnd, UINT msg, WPARAM wp, LP
                        hit.message_index < self->messages_.size() &&
                        hit.image_index < self->messages_[hit.message_index].images.size()) {
                 const auto& m = self->messages_[hit.message_index];
-                self->OpenImagePreview(m.images[hit.image_index], m.id * 16 + static_cast<int64_t>(hit.image_index));
+                std::vector<ImageAttachment> loaded;
+                if (m.load_images) loaded = m.load_images();
+                const auto& images = m.load_images ? loaded : m.images;
+                if (images.size() == m.images.size()) {
+                    self->OpenImagePreview(images[hit.image_index], m.id * 16 + static_cast<int64_t>(hit.image_index));
+                } else {
+                    self->notice_ = L"无法读取历史图片";
+                    self->UpdateButtonStates();
+                }
             }
             return 0;
         }
@@ -1945,16 +1987,22 @@ LRESULT MainWindow::HandleMessage(UINT msg, WPARAM wp, LPARAM lp) {
             limits->ptMinTrackSize.y = MulDiv(compact_ ? compact_height_ : 360, dpi, 96);
             return 0;
         }
+        case WM_WINDOWPOSCHANGING: {
+            auto* pos = reinterpret_cast<WINDOWPOS*>(lp);
+            if (size_drag_ && !(pos->flags & SWP_NOSIZE)) pos->flags |= SWP_NOCOPYBITS;
+            break;
+        }
         case WM_SIZING:
             if (!size_drag_) {
                 size_drag_ = true;
                 ClearWindowShape();
             }
-            break;
+            return TRUE;
         case WM_EXITSIZEMOVE: {
             if (size_drag_) {
                 size_drag_ = false;
                 UpdateWindowShape();
+                RedrawWindow(hwnd_, nullptr, nullptr, RDW_INVALIDATE | RDW_ALLCHILDREN | RDW_UPDATENOW);
             }
             RECT r{};
             GetWindowRect(hwnd_, &r);
@@ -1997,7 +2045,7 @@ LRESULT MainWindow::HandleMessage(UINT msg, WPARAM wp, LPARAM lp) {
             RECT rc{};
             GetClientRect(hwnd_, &rc);
             bool l = dx < 6, r = dx >= rc.right / scale - 6;
-            bool t = !compact_ && dy < 5, b = !compact_ && dy >= rc.bottom / scale - 6;
+            bool t = !compact_ && dy < 6, b = !compact_ && dy >= rc.bottom / scale - 6;
             if (l) return t ? HTTOPLEFT : b ? HTBOTTOMLEFT : HTLEFT;
             if (r) return t ? HTTOPRIGHT : b ? HTBOTTOMRIGHT : HTRIGHT;
             if (t || b) return t ? HTTOP : HTBOTTOM;
@@ -2036,6 +2084,10 @@ LRESULT MainWindow::HandleMessage(UINT msg, WPARAM wp, LPARAM lp) {
             return 0;
 
         case WM_SETCURSOR:
+            if (LOWORD(lp) == HTCAPTION) {
+                SetCursor(LoadCursorW(nullptr, IDC_SIZEALL));
+                return TRUE;
+            }
             if (LOWORD(lp) == HTCLIENT && hovered_btn_ != ChromeBtnId::None) {
                 SetCursor(LoadCursorW(nullptr, IDC_HAND));
                 return TRUE;
@@ -2181,6 +2233,11 @@ LRESULT MainWindow::HandleMessage(UINT msg, WPARAM wp, LPARAM lp) {
         case WM_SIZE:
             if (!size_drag_) UpdateWindowShape();
             LayoutControls();
+            if (size_drag_ && IsWindowVisible(hwnd_)) {
+                // The native list needs its unused rows cleared on growth.
+                RedrawWindow(hwnd_, nullptr, nullptr, RDW_INVALIDATE | RDW_ALLCHILDREN |
+                             RDW_UPDATENOW | (sidebar_open_ ? RDW_ERASE : RDW_NOERASE));
+            }
             return 0;
 
         case WM_DPICHANGED: {
@@ -2193,7 +2250,7 @@ LRESULT MainWindow::HandleMessage(UINT msg, WPARAM wp, LPARAM lp) {
                              SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOCOPYBITS);
             }
             ApplyTheme();
-            UpdateWindowShape();
+            if (!size_drag_) UpdateWindowShape();
             LayoutControls();
             return 0;
         }

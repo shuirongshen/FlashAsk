@@ -204,7 +204,7 @@ private:
     D2D1_RECT_F composer_rect_{};
     D2D1_RECT_F sidebar_search_rect_{};
     D2D1_RECT_F footer_status_rect_{};
-    static constexpr float drag_strip_dip_ = 10.0f;
+    static constexpr float drag_strip_dip_ = 26.0f;
     static constexpr int compact_height_ = 124;
     size_t greeting_index_ = 0;
     std::vector<D2D1_RECT_F> attachment_slots_;

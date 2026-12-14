@@ -2,6 +2,7 @@
 
 #include "storage/models.h"
 
+#include <atomic>
 #include <cstdint>
 #include <optional>
 #include <string>
@@ -13,11 +14,13 @@ namespace flashask::network {
 inline constexpr const char* kDeepSeekHost = "api.deepseek.com";
 inline constexpr uint16_t kDeepSeekPort = 443;
 inline constexpr const char* kDeepSeekChatPath = "/chat/completions";
-inline constexpr const char* kDeepSeekModel = "deepseek-flash";  // DeepSeek-V4.1-Flash-1017
+// Stable API alias. DeepSeek routes it to the current Flash model.
+inline constexpr const char* kDeepSeekModel = "deepseek-flash";
 
 struct ChatRequestOptions {
     bool thinking_enabled = false;
     bool web_search_enabled = false;
+    bool low_detail_history_images = false;
 };
 
 struct StreamDelta {
@@ -66,10 +69,12 @@ struct ApiError {
 // - thinking: {"type": "enabled" | "disabled"} (uses official default effort; no temperature/top_p exposed)
 // - tools: [{"type": "deepseek_web_search"}, {"type": "deepseek_read_url"}] when web_search_enabled
 // - stream: true, stream_options: {"include_usage": true}
-// - Preserves assistant reasoning_content (required when tools are active) and server_tool_calls verbatim
-// - Encodes user image attachments as image_url data URIs with detail="original"
+// - Sends previous reasoning when tools are declared, and preserves server_tool_calls for link context
+// - Uses original image detail by default. The optional setting lowers detail for older large images.
+// Returns an empty body on cancellation or if persisted images cannot be restored.
 std::string BuildChatRequestJson(const std::vector<Message>& history,
-                                 const ChatRequestOptions& options);
+                                 const ChatRequestOptions& options,
+                                 const std::atomic<bool>* cancelled = nullptr);
 
 // Parses one SSE data payload (either "[DONE]" or JSON chat.completion.chunk).
 StreamDelta ParseStreamChunk(std::string_view sse_data);

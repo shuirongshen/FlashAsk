@@ -3,6 +3,7 @@
 #include "storage/models.h"
 
 #include <cstdint>
+#include <memory>
 #include <string>
 #include <vector>
 
@@ -47,9 +48,11 @@ public:
     bool DeleteMessage(int64_t message_id);
 
     // Paginated messages for a conversation (chronological order).
-    std::vector<Message> GetMessages(int64_t conversation_id, int limit = 200, int offset = 0) const;
+    std::vector<Message> GetMessages(int64_t conversation_id, int limit = 200, int offset = 0,
+                                     bool defer_images = false) const;
 
-    std::vector<Message> GetRecentMessages(int64_t conversation_id, int limit) const;
+    std::vector<Message> GetRecentMessages(int64_t conversation_id, int limit, bool defer_images = false) const;
+    void DeferImages(Message& stored) const;
 
     // Marks any messages left in Streaming status (e.g. after unexpected crash/exit) as Aborted.
     int RecoverInterruptedStreams();
@@ -68,6 +71,7 @@ private:
     bool ExecSimple(const char* sql, std::string* out_error = nullptr);
 
     sqlite3* db_ = nullptr;
+    mutable std::weak_ptr<sqlite3> image_reader_;
     std::string path_;
 };
 
