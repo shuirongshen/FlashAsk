@@ -1,6 +1,6 @@
 # FlashAsk — Agent & Developer Handoff Guide
 
-This file provides essential architectural context and non-negotiable invariants for local coding agents and contributors iterating on **FlashAsk** (`v1.2.6`).
+This file provides architectural context and invariants for contributors working on **FlashAsk**. See `CMakeLists.txt` for the current version.
 
 ## 1. Product Philosophy (Do Not Violate)
 - **Zero-friction core loop**: Press `Alt + Space` from any app → full screen of the active foreground monitor is captured *before* the assistant window appears → compact floating composer opens at bottom-center with input focused, random warm greeting placeholder, and screenshot attached → type question and press `Enter` → reading area expands upward and streams text + screenshot(s) to DeepSeek.
