@@ -52,15 +52,15 @@
 
 一天里，FlashAsk 大部分时间都在等我按快捷键。收起窗口时，它会释放绘图资源，清理一部分数据库缓存，留下还没写完的草稿。
 
-v1.2.9 优化了浮窗绘制和历史图片加载。发布前的离屏测试里，空浮窗绘制后的进程私有提交量中位数从 35.7 MiB 降到 6.3 MiB。测试条件和完整数据见[性能记录](docs/PERFORMANCE.md)。
+v1.2.9 优化了浮窗绘制和历史图片加载。发布前的离屏测试里，空浮窗绘制后的进程私有提交量中位数从 35.7 MiB 降到 6.3 MiB。测试条件和完整数据见[性能记录](docs/性能记录.md)。
 
-早期开发时，我拍过两张任务管理器的照片。一张里浮窗还显示着一页积分推导，FlashAsk 那一行写着 **8.4 MB**。另一张里是 **1.9 MB**。这是两个瞬间的读数，实际占用会随图片、对话和系统状态变化。[查看测量记录和方法](docs/PERFORMANCE.md)
+早期开发时，我拍过两张任务管理器的照片。一张里浮窗还显示着一页积分推导，FlashAsk 那一行写着 **8.4 MB**。另一张里是 **1.9 MB**。这是两个瞬间的读数，实际占用会随图片、对话和系统状态变化。[查看测量记录和方法](docs/性能记录.md)
 
 ## 移动和缩放
 
 从 v1.2.9 起，可以按住顶部三个点或旁边的空白处移动浮窗。展开回答后，拖动最上沿或最下沿可以调整高度。连续拖动时的闪烁情况仍待在实际桌面确认。
 
-[已知问题](docs/KNOWN_ISSUES.md) · [提交反馈](https://github.com/shuirongshen/FlashAsk/issues/new)
+[已知问题](docs/已知问题.md) · [提交反馈](https://github.com/shuirongshen/FlashAsk/issues/new)
 
 ## 从源码构建
 
@@ -74,7 +74,15 @@ FlashAsk 用 C++20 写成。窗口和输入框用 Win32，文字与图形用 Dir
 
 脚本会构建 Release 并运行核心测试和原生窗口测试。生成的程序在 `build\win64-Release\FlashAsk.exe`。
 
-[Windows CI](https://github.com/shuirongshen/FlashAsk/actions/workflows/windows.yml) · [架构](docs/ARCHITECTURE.md) · [开发沿革](docs/ITERATION_LOG.md) · [发布流程](docs/RELEASING.md)
+[Windows CI](https://github.com/shuirongshen/FlashAsk/actions/workflows/windows.yml) · [架构](docs/项目结构.md) · [开发沿革](docs/开发记录.md) · [发布流程](docs/发布流程.md)
+
+## 文件夹怎么找
+
+- `src` 是程序源代码，`tests` 是测试代码，`third_party` 是随项目编译的第三方源码。
+- `assets` 放图标和 Windows 资源，`cmake` 放交叉编译配置。
+- `docs` 放使用、设计和开发文档，面向开发者的说明文件名已换成中文。
+- `build` 放编译结果和便携发布包，旧版本及临时文件在 `build/archive`。
+- `CMakeLists.txt`、`build.ps1`、`package.ps1` 和 `test.ps1` 是构建、打包和测试入口，请保留原名。
 
 ---
 
