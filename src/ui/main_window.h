@@ -120,6 +120,7 @@ private:
     void FitWindow();
     void SelectWakeGreeting();
     void UpdateWindowShape();
+    void ClearWindowShape();
     void SetHistoryOpen(bool open);
     void OpenSelectedConversation();
     void RemoveAttachment(size_t slot);
@@ -222,6 +223,7 @@ private:
     SIZE shape_size_{};
     int shape_diameter_ = 0;
     bool placing_wake_window_ = false;
+    bool size_drag_ = false;
 
     platform::HotkeyManager hotkey_;
     platform::TrayIcon tray_;

@@ -366,10 +366,25 @@ void MainWindow::UpdateWindowShape() {
     // SetWindowRgn takes ownership on success, and may send window-position messages.
     shape_size_ = size;
     shape_diameter_ = diameter;
-    if (!SetWindowRgn(hwnd_, region, IsWindowVisible(hwnd_))) {
+    // bRedraw must stay FALSE. An interactive resize sends WM_SIZE per mouse
+    // move, and letting each one redraw the whole window produced the flicker.
+    if (!SetWindowRgn(hwnd_, region, FALSE)) {
         DeleteObject(region);
         shape_size_ = {};
+        return;
     }
+    InvalidateRect(hwnd_, nullptr, FALSE);
+}
+
+// While the user drags an edge, keep the window rectangular. A rounded region
+// applied on every WM_SIZE lags one step behind the pointer, which reads as a
+// flickering window and as a top edge that refuses to follow the drag. The
+// shape is restored in WM_EXITSIZEMOVE.
+void MainWindow::ClearWindowShape() {
+    if (!SetWindowRgn(hwnd_, nullptr, FALSE)) return;
+    shape_size_ = {};
+    shape_diameter_ = 0;
+    InvalidateRect(hwnd_, nullptr, FALSE);
 }
 
 void MainWindow::LayoutControls() {
@@ -1930,7 +1945,17 @@ LRESULT MainWindow::HandleMessage(UINT msg, WPARAM wp, LPARAM lp) {
             limits->ptMinTrackSize.y = MulDiv(compact_ ? compact_height_ : 360, dpi, 96);
             return 0;
         }
+        case WM_SIZING:
+            if (!size_drag_) {
+                size_drag_ = true;
+                ClearWindowShape();
+            }
+            break;
         case WM_EXITSIZEMOVE: {
+            if (size_drag_) {
+                size_drag_ = false;
+                UpdateWindowShape();
+            }
             RECT r{};
             GetWindowRect(hwnd_, &r);
             int dpi = platform::GetWindowDpiSafe(hwnd_);
@@ -2154,7 +2179,7 @@ LRESULT MainWindow::HandleMessage(UINT msg, WPARAM wp, LPARAM lp) {
             return TRUE;
         }
         case WM_SIZE:
-            UpdateWindowShape();
+            if (!size_drag_) UpdateWindowShape();
             LayoutControls();
             return 0;
 

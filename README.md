@@ -10,6 +10,8 @@ FlashAsk 是一个 Windows 原生截图问答工具。按 `Alt + Space`，它会
 
 适用于 Windows x64。到仓库的 Releases 下载 `FlashAsk-1.2.7-win64-portable.zip`，解压并运行 `FlashAsk.exe`。在底栏设置里保存自己的 DeepSeek API Key。FlashAsk 是独立项目，由 DeepSeek API 提供回答。
 
+首次运行如果出现「Windows 已保护你的电脑」，点「更多信息」→「仍要运行」。程序尚未做代码签名，这一步每次换新版都会出现一次。
+
 | 操作 | 快捷键 |
 | --- | --- |
 | 唤醒或收起 | `Alt + Space` |
@@ -24,6 +26,24 @@ FlashAsk 是一个 Windows 原生截图问答工具。按 `Alt + Space`，它会
 - API Key 保存在 Windows 凭据管理器。对话、图片和偏好保存在 `%LOCALAPPDATA%\FlashAsk\flashask.db`，数据库未加密。用系统查看器打开图片时，预览文件写入同一目录下的 `preview_cache`。
 - 程序当前未签名。[已知限制](docs/KNOWN_ISSUES.md)
 
+## 性能实测
+
+以下是 Release 构建在 Windows 11（i5-11320H、16 GB、1920×1080）上的一次实测，用进程计数器采样，和任务管理器同源：
+
+| 指标 | 实测 |
+| --- | --- |
+| 进程创建到主窗口就绪 | 约 0.20 秒 |
+| 托盘待机工作集 | 17 MB |
+| 托盘待机私有提交 | 4.3 MB |
+| 窗口展开、空闲 10 秒后工作集 | 54 MB |
+| 窗口展开、空闲 10 秒后私有提交 | 38 MB |
+| 空闲 CPU（20 秒平均） | 0.47% |
+| 线程 / 句柄 | 7 / 290 |
+
+两点需要说明。任务管理器「内存」列显示的是私有工作集，通常比上表的私有提交小得多，后台待机久了系统还会把工作集裁到几 MB，所以同一个程序可能显示 2 MB，也可能显示 50 MB，都不算错。另外，离屏测试的耗时不能用来推算热键唤醒延迟；唤醒还包括同步截图、缩略图和一次 DWM 提交。
+
+执行 `.\test.ps1 -RunMemoryBench` 可以复现托盘待机那两行数字。窗口展开后的占用取决于历史会话里的图片数量。
+
 ## 从源码构建
 
 安装 Visual Studio C++ 桌面开发工具、Windows SDK、CMake 3.22 或更新版本及 Ninja，在 PowerShell 中运行以下命令。
@@ -33,6 +53,8 @@ FlashAsk 是一个 Windows 原生截图问答工具。按 `Alt + Space`，它会
 ```
 
 脚本会构建 Release 并运行核心测试和原生窗口测试。可执行文件位于 `build\win64-Release\FlashAsk.exe`。
+
+如果提示「在此系统上禁止运行脚本」，改用 `powershell -ExecutionPolicy Bypass -File .\build.ps1`。
 
 [架构](docs/ARCHITECTURE.md) · [更新记录](CHANGELOG.md) · [发布流程](docs/RELEASING.md)
 
