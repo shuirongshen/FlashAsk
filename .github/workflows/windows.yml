@@ -1,0 +1,28 @@
+name: Windows build and tests
+
+on:
+  push:
+    branches: [main]
+    tags: ['v*']
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build-and-test:
+    runs-on: windows-latest
+    steps:
+      - name: Check out source
+        uses: actions/checkout@v4
+
+      - name: Configure x64 Release
+        run: cmake -S . -B build/ci -A x64 -DCMAKE_CONFIGURATION_TYPES=Release -DFLASHASK_BUILD_TESTS=ON
+
+      - name: Build
+        run: cmake --build build/ci --config Release --parallel
+
+      - name: Run unit and native UI tests
+        run: ctest --test-dir build/ci --build-config Release --output-on-failure
