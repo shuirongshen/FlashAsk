@@ -10,6 +10,7 @@
 #include "storage/database.h"
 
 #include <nlohmann/json.hpp>
+#include <sqlite3.h>
 
 #include <cassert>
 #include <cstdio>
@@ -419,6 +420,82 @@ void TestAutoCaptureAsyncStateMachine() {
     EXPECT_TRUE(!st.HasAnyAttachment());
 }
 
+void TestCaptureFailuresAndOwnership() {
+    capture::PendingCaptureState state;
+    const ImageAttachment manual{"image/png", "clipboard", 100, 100, 4};
+    const ImageAttachment automatic{"image/png", "screen", 200, 100, 5};
+    EXPECT_TRUE(state.AddReadyImage(manual));
+    auto first = state.BeginAsyncCapture(200,100);
+    EXPECT_TRUE(state.RequestSendWaitIfEncoding());
+    EXPECT_TRUE(!state.CompleteAsyncCapture(first, std::nullopt));
+    EXPECT_TRUE(!state.IsSendWaiting() && !state.HasAutoCapture());
+    EXPECT_EQ(state.FirstReadyImage()->base64_data, manual.base64_data);
+    EXPECT_TRUE(!state.CompleteAsyncCapture(first, automatic));
+    EXPECT_EQ(state.ImageCount(), size_t{1});
+
+    auto second = state.BeginAsyncCapture(200,100);
+    EXPECT_TRUE(state.RequestSendWaitIfEncoding());
+    for (int i=0; i<4; ++i) EXPECT_TRUE(state.AddReadyImage(manual));
+    EXPECT_TRUE(!state.IsSendWaiting() && !state.AddReadyImage(manual));
+    EXPECT_TRUE(!state.CompleteAsyncCapture(second, automatic));
+    EXPECT_EQ(state.ImageCount(), size_t{6});
+    EXPECT_EQ(state.FirstReadyImage()->base64_data, automatic.base64_data);
+    state.CancelAutoCapture();
+    EXPECT_EQ(state.ImageCount(), size_t{5});
+    EXPECT_TRUE(state.AddReadyImage(manual));
+    EXPECT_EQ(state.BeginAsyncCapture(200,100), uint64_t{0});
+    EXPECT_TRUE(!state.IsEncoding() && !state.HasAutoCapture());
+    EXPECT_EQ(state.ImageCount(), size_t{6});
+    for (const auto& image : state.ReadyImages()) EXPECT_EQ(image.base64_data, manual.base64_data);
+}
+
+void TestStreamOutcome() {
+    auto success = [](std::string_view bytes) {
+        network::StreamOutcome outcome;
+        network::SseParser parser([&](const auto& event) {
+            outcome.Observe(network::ParseStreamChunk(event.data));
+        });
+        for (auto c : bytes) parser.Feed(std::string_view(&c,1));
+        parser.Flush();
+        return !outcome.Failure(false, parser.malformed_utf8_chunks() != 0);
+    };
+    const std::string partial = "data: {\"choices\":[{\"delta\":{\"content\":\"中文\"}}]}\n\n";
+    EXPECT_TRUE(success(partial + "data: [DONE]\n\n"));
+    EXPECT_TRUE(!success(partial));
+    EXPECT_TRUE(!success(partial + "data: {bad}\n\ndata: [DONE]\n\n"));
+    EXPECT_TRUE(!success(partial + "data: {\"error\":{\"message\":\"failed\"}}\n\ndata: [DONE]\n\n"));
+    EXPECT_TRUE(!success(partial + "data: {\"choices\":[{\"finish_reason\":\"length\"}]}\n\ndata: [DONE]\n\n"));
+}
+
+void TestRecentMessagesAndTransientDbError() {
+    storage::Database db;
+    EXPECT_TRUE(db.Open(":memory:"));
+    auto id = db.CreateConversation("长对话");
+    Message m;
+    m.conversation_id = id;
+    for (int i=0;i<207;++i) {
+        m.content = std::to_string(i);
+        EXPECT_TRUE(db.InsertMessage(m) > 0);
+    }
+    auto recent = db.GetRecentMessages(id, 200);
+    EXPECT_EQ(recent.size(), size_t{200});
+    EXPECT_EQ(recent.front().content, std::string("7"));
+    EXPECT_EQ(recent.back().content, std::string("206"));
+    db.Close();
+
+    // A valid database with a schema name collision must never be quarantined.
+    auto tmp = std::filesystem::temp_directory_path() / "flashask_unit_test_schema.db";
+    std::error_code ec;
+    EXPECT_TRUE(!std::filesystem::exists(tmp));
+    sqlite3* raw = nullptr;
+    EXPECT_EQ(sqlite3_open(tmp.string().c_str(), &raw), SQLITE_OK);
+    EXPECT_EQ(sqlite3_exec(raw, "CREATE TABLE conversations(id INTEGER);", nullptr,nullptr,nullptr), SQLITE_OK);
+    sqlite3_close(raw);
+    EXPECT_TRUE(!db.Open(tmp.string()));
+    EXPECT_TRUE(std::filesystem::exists(tmp));
+    std::filesystem::remove(tmp,ec);
+}
+
 void TestCaptureHelpersAndHotkeyAndMasking() {
     const uint8_t sample[] = {'H', 'i', '!'};
     EXPECT_EQ(capture::Base64Encode(sample, 3), std::string("SGkh"));
@@ -550,6 +627,13 @@ void TestMarkdownStreamingStabilityRegression() {
 }
 
 void TestMathLayoutMalformedAndDeepNesting() {
+    std::string roots;
+    for (int i=0;i<1400;++i) roots += "\\sqrt";
+    auto ast = render::ParseLatexMath(roots+"x");
+    EXPECT_TRUE(render::Needs2DMathLayout(ast));
+    std::string deep;
+    for (int i=0;i<1400;++i) deep += "\\sqrt{";
+    EXPECT_TRUE(!render::FormatLatexToUnicode(deep+"x"+std::string(1400,'}')).display_text.empty());
     // Incomplete / malformed streaming LaTeX must always terminate cleanly
     const char* incomplete[] = {
         "",
@@ -656,6 +740,9 @@ int main() {
     RunTest("Markdown & LaTeX Math Parser", TestMarkdownAndMathParser);
     RunTest("2D LaTeX Math AST Engine", Test2DMathLayoutAst);
     RunTest("SQLite Migrations, Search & Corruption Recovery", TestSqliteDatabaseAndCorruptionRecovery);
+    RunTest("Attachment ownership and capture failure", TestCaptureFailuresAndOwnership);
+    RunTest("Stream completion and partial results", TestStreamOutcome);
+    RunTest("Recent messages and failed migration", TestRecentMessagesAndTransientDbError);
     RunTest("Auto-Capture Async State Machine & Send-Wait", TestAutoCaptureAsyncStateMachine);
     RunTest("Capture Scaling, Base64, Hotkey & Key Masking", TestCaptureHelpersAndHotkeyAndMasking);
     RunTest("Markdown Streaming Stability & Infinite-Loop Regression", TestMarkdownStreamingStabilityRegression);

@@ -19,9 +19,10 @@ private:
     HWND prev_hwnd_ = nullptr;
 };
 
-// Positions a floating window centered on the monitor containing the mouse cursor,
-// respecting the monitor's work area and DPI scale.
-void CenterWindowOnActiveMonitor(HWND hwnd, int logical_width, int logical_height);
+// Uses the foreground window's display, falling back to the pointer.
+HMONITOR ActiveMonitor();
+RECT WakeWindowBounds(const RECT& work, UINT dpi, int logical_width, int logical_height);
+void PlaceWakeWindow(HWND hwnd, HMONITOR monitor, int logical_width, int logical_height);
 
 // Returns DPI for the given window (falls back to 96 on older systems).
 UINT GetWindowDpiSafe(HWND hwnd);

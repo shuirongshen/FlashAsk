@@ -79,7 +79,7 @@ struct AppSettings {
     bool thinking_enabled = false;
     bool web_search_enabled = false;
     bool auto_capture_enabled = true;    // Default ON: auto-capture full screen on wake
-    bool capture_notice_shown = false;   // First-use privacy disclosure shown flag
+    bool capture_notice_shown = false;   // Preserved for compatibility with earlier versions.
     int window_width = 680;
     int window_height = 480;
 };

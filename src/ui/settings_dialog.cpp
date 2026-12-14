@@ -8,6 +8,7 @@
 #include "platform/window_focus.h"
 #include "security/credential_store.h"
 #include "ui/theme.h"
+#include "ui/edit_hint.h"
 
 #include <commctrl.h>
 #include <dwmapi.h>
@@ -24,8 +25,9 @@ constexpr int kIdHotkeyCombo = 1004;
 constexpr int kIdThemeCombo = 1005;
 constexpr int kIdAutostartChk = 1006;
 constexpr int kIdClearHistBtn = 1007;
-constexpr int kIdSaveBtn = 1008;
-constexpr int kIdCancelBtn = 1009;
+constexpr int kIdSaveBtn = IDOK;
+constexpr int kIdCancelBtn = IDCANCEL;
+constexpr wchar_t kAutostartLabel[] = L"登录 Windows 后在托盘启动";
 
 struct HotkeyPreset {
     uint32_t mods;
@@ -44,8 +46,10 @@ constexpr HotkeyPreset kPresets[] = {
 struct DialogState {
     SettingsResult result;
     ThemePalette palette = LightPalette();
+    EditHint key_hint;
     bool done = false;
     bool key_modified = false;
+    bool delete_key = false;
     HWND edit_key = nullptr;
     HWND combo_hotkey = nullptr;
     HWND combo_theme = nullptr;
@@ -54,6 +58,39 @@ struct DialogState {
     HBRUSH bg_brush = nullptr;
     HBRUSH input_brush = nullptr;
 };
+
+void DrawDarkAutostartCheckbox(const DialogState& state, const NMCUSTOMDRAW& draw) {
+    int saved = SaveDC(draw.hdc);
+    if (!saved) return;
+    FillRect(draw.hdc, &draw.rc, state.bg_brush);
+    int dpi = platform::GetWindowDpiSafe(draw.hdr.hwndFrom);
+    int size = MulDiv(14, dpi, 96);
+    int top = draw.rc.top + (draw.rc.bottom - draw.rc.top - size) / 2;
+    RECT square{draw.rc.left, top, draw.rc.left + size, top + size};
+    bool checked = SendMessageW(draw.hdr.hwndFrom, BM_GETCHECK, 0, 0) == BST_CHECKED;
+    UINT flags = DFCS_BUTTONCHECK;
+    if (checked) flags |= DFCS_CHECKED;
+    if (draw.uItemState & CDIS_SELECTED) flags |= DFCS_PUSHED;
+    if (draw.uItemState & CDIS_DISABLED) flags |= DFCS_INACTIVE;
+    DrawFrameControl(draw.hdc, &square, DFC_BUTTON, flags);
+
+    RECT text = draw.rc;
+    text.left = square.right + MulDiv(6, dpi, 96);
+    if (state.font) SelectObject(draw.hdc, state.font);
+    SetBkMode(draw.hdc, TRANSPARENT);
+    SetTextColor(draw.hdc, ToColorRef(draw.uItemState & CDIS_DISABLED
+                                        ? state.palette.text_secondary : state.palette.text_primary));
+    DrawTextW(draw.hdc, kAutostartLabel, -1, &text, DT_LEFT | DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX);
+    if ((draw.uItemState & CDIS_FOCUS) &&
+        !(SendMessageW(draw.hdr.hwndFrom, WM_QUERYUISTATE, 0, 0) & UISF_HIDEFOCUS)) {
+        SIZE extent{};
+        GetTextExtentPoint32W(draw.hdc, kAutostartLabel, ARRAYSIZE(kAutostartLabel) - 1, &extent);
+        int text_top = text.top + (text.bottom - text.top - extent.cy) / 2;
+        RECT focus{text.left - 1, text_top - 1, text.left + extent.cx + 1, text_top + extent.cy + 1};
+        DrawFocusRect(draw.hdc, &focus);
+    }
+    RestoreDC(draw.hdc, saved);
+}
 
 LRESULT CALLBACK SettingsWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     auto* st = reinterpret_cast<DialogState*>(GetWindowLongPtrW(hwnd, GWLP_USERDATA));
@@ -86,13 +123,28 @@ LRESULT CALLBACK SettingsWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                 return reinterpret_cast<LRESULT>(st->input_brush);
             }
             break;
+        case WM_NOTIFY: {
+            const auto* header = reinterpret_cast<const NMHDR*>(lp);
+            if (st && st->palette.is_dark && header->hwndFrom == st->chk_autostart && header->code == NM_CUSTOMDRAW) {
+                const auto& draw = *reinterpret_cast<const NMCUSTOMDRAW*>(lp);
+                if (draw.dwDrawStage == CDDS_PREPAINT) {
+                    DrawDarkAutostartCheckbox(*st, draw);
+                    return CDRF_SKIPDEFAULT;
+                }
+            }
+            break;
+        }
         case WM_COMMAND: {
             if (!st) break;
             int id = LOWORD(wp);
             int code = HIWORD(wp);
 
             if (id == kIdApiKeyEdit && code == EN_CHANGE) {
+                InvalidateRect(st->edit_key, nullptr, TRUE);
+                if (st->delete_key) st->key_hint.text = L"已保留密钥";
                 st->key_modified = true;
+                st->delete_key = false;
+                SetDlgItemTextW(hwnd, kIdDelKeyBtn, L"删除");
                 return 0;
             }
             if (id == kIdGetKeyBtn) {
@@ -100,22 +152,32 @@ LRESULT CALLBACK SettingsWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                 return 0;
             }
             if (id == kIdDelKeyBtn) {
-                security::CredentialStore::DeleteApiKey();
+                bool pending = !st->delete_key;
                 SetWindowTextW(st->edit_key, L"");
                 st->key_modified = false;
-                MessageBoxW(hwnd, L"已从 Windows 凭据管理器中删除 API Key。", L"FlashAsk", MB_OK | MB_ICONINFORMATION);
+                st->delete_key = pending;
+                SetDlgItemTextW(hwnd, kIdDelKeyBtn, pending ? L"撤销" : L"删除");
+                st->key_hint.text = pending ? L"保存后删除密钥" : L"已保留密钥";
+                InvalidateRect(st->edit_key, nullptr, TRUE);
                 return 0;
             }
             if (id == kIdClearHistBtn) {
+                if (st->result.clear_history_requested) {
+                    st->result.clear_history_requested = false;
+                    SetDlgItemTextW(hwnd, kIdClearHistBtn, L"清空历史记录");
+                    return 0;
+                }
                 if (MessageBoxW(hwnd,
-                                L"确定要清空所有本地聊天记录及附件吗？此操作不可撤销。",
-                                L"清空历史记录", MB_YESNO | MB_ICONWARNING) == IDYES) {
+                                L"保存设置后将删除本地对话、附件和预览缓存，同时清空当前草稿。确定继续吗？",
+                                L"清空历史记录", MB_YESNO | MB_ICONWARNING | MB_DEFBUTTON2) == IDYES) {
                     st->result.clear_history_requested = true;
-                    MessageBoxW(hwnd, L"已标记清空本地历史记录，点击“保存”后生效。", L"FlashAsk", MB_OK | MB_ICONINFORMATION);
+                    SetDlgItemTextW(hwnd, kIdClearHistBtn, L"撤销清空历史");
                 }
                 return 0;
             }
             if (id == kIdSaveBtn) {
+                bool key_ok = true;
+                if (st->delete_key) key_ok = security::CredentialStore::DeleteApiKey();
                 if (st->key_modified) {
                     int len = GetWindowTextLengthW(st->edit_key);
                     std::wstring wkey(static_cast<size_t>(len), L'\0');
@@ -126,12 +188,17 @@ LRESULT CALLBACK SettingsWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                     while (!key.empty() && (key.front() == ' ' || key.front() == '\t')) key.erase(key.begin());
                     while (!key.empty() && (key.back() == ' ' || key.back() == '\t')) key.pop_back();
                     if (!key.empty()) {
-                        security::CredentialStore::SaveApiKey(key);
+                        key_ok = security::CredentialStore::SaveApiKey(key);
                         SecureZeroMemory(key.data(), key.size());
                     }
                     if (!wkey.empty()) {
                         SecureZeroMemory(wkey.data(), wkey.size() * sizeof(wchar_t));
                     }
+                }
+
+                if (!key_ok) {
+                    MessageBoxW(hwnd, L"无法更新 Windows 凭据，请检查后重试。", L"FlashAsk", MB_ICONERROR);
+                    return 0;
                 }
 
                 int hk_idx = static_cast<int>(SendMessageW(st->combo_hotkey, CB_GETCURSEL, 0, 0));
@@ -154,7 +221,10 @@ LRESULT CALLBACK SettingsWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
 
                 bool autostart = (SendMessageW(st->chk_autostart, BM_GETCHECK, 0, 0) == BST_CHECKED);
                 st->result.settings.autostart = autostart;
-                platform::SetAutostartEnabled(autostart);
+                if (autostart != platform::IsAutostartEnabled() && !platform::SetAutostartEnabled(autostart)) {
+                    st->result.settings.autostart = platform::IsAutostartEnabled();
+                    MessageBoxW(hwnd, L"开机启动设置未能更改。", L"FlashAsk", MB_ICONWARNING);
+                }
 
                 st->result.saved = true;
                 st->done = true;
@@ -215,7 +285,7 @@ SettingsResult ShowSettingsDialog(HWND parent, const AppSettings& current_settin
     auto S = [dpi](int v) { return MulDiv(v, static_cast<int>(dpi), 96); };
 
     int w = S(440);
-    int h = S(320);
+    int h = S(352);
     RECT pr{};
     if (parent && GetWindowRect(parent, &pr)) {
         pr.left = pr.left + ((pr.right - pr.left) - w) / 2;
@@ -254,7 +324,7 @@ SettingsResult ShowSettingsDialog(HWND parent, const AppSettings& current_settin
     };
 
     int y = S(16);
-    HWND lbl1 = CreateWindowW(L"STATIC", L"DeepSeek API Key（加密保存于系统凭据管理器）：",
+    HWND lbl1 = CreateWindowW(L"STATIC", L"DeepSeek 密钥   ·   保存在 Windows 凭据管理器",
                               WS_CHILD | WS_VISIBLE, S(18), y, S(390), S(20), dlg, nullptr, hinst, nullptr);
     set_font(lbl1);
     y += S(24);
@@ -265,13 +335,8 @@ SettingsResult ShowSettingsDialog(HWND parent, const AppSettings& current_settin
         S(18), y, S(260), S(26), dlg, reinterpret_cast<HMENU>(static_cast<intptr_t>(kIdApiKeyEdit)), hinst, nullptr);
     set_font(st.edit_key);
 
-    if (security::CredentialStore::HasApiKey()) {
-        SendMessageW(st.edit_key, EM_SETCUEBANNER, TRUE,
-                     reinterpret_cast<LPARAM>(L"已保存密钥（输入新密钥可覆盖）"));
-    } else {
-        SendMessageW(st.edit_key, EM_SETCUEBANNER, TRUE,
-                     reinterpret_cast<LPARAM>(L"sk-..."));
-    }
+    st.key_hint.Attach(st.edit_key, st.palette, security::CredentialStore::HasApiKey()
+                       ? L"已保存密钥（输入新密钥可覆盖）" : L"sk-…");
 
     HWND btn_get = CreateWindowW(L"BUTTON", L"获取密钥", WS_CHILD | WS_VISIBLE | WS_TABSTOP,
                                  S(284), y, S(64), S(26), dlg, reinterpret_cast<HMENU>(static_cast<intptr_t>(kIdGetKeyBtn)), hinst, nullptr);
@@ -281,7 +346,7 @@ SettingsResult ShowSettingsDialog(HWND parent, const AppSettings& current_settin
     set_font(btn_del);
     y += S(40);
 
-    HWND lbl2 = CreateWindowW(L"STATIC", L"全局唤醒快捷键：", WS_CHILD | WS_VISIBLE,
+    HWND lbl2 = CreateWindowW(L"STATIC", L"唤醒快捷键", WS_CHILD | WS_VISIBLE,
                               S(18), y + S(3), S(120), S(20), dlg, nullptr, hinst, nullptr);
     set_font(lbl2);
     st.combo_hotkey = CreateWindowW(L"COMBOBOX", L"",
@@ -299,7 +364,7 @@ SettingsResult ShowSettingsDialog(HWND parent, const AppSettings& current_settin
     SendMessageW(st.combo_hotkey, CB_SETCURSEL, sel_hk, 0);
     y += S(38);
 
-    HWND lbl3 = CreateWindowW(L"STATIC", L"界面主题：", WS_CHILD | WS_VISIBLE,
+    HWND lbl3 = CreateWindowW(L"STATIC", L"外观", WS_CHILD | WS_VISIBLE,
                               S(18), y + S(3), S(120), S(20), dlg, nullptr, hinst, nullptr);
     set_font(lbl3);
     st.combo_theme = CreateWindowW(L"COMBOBOX", L"",
@@ -313,14 +378,18 @@ SettingsResult ShowSettingsDialog(HWND parent, const AppSettings& current_settin
     SendMessageW(st.combo_theme, CB_SETCURSEL, sel_th, 0);
     y += S(38);
 
-    st.chk_autostart = CreateWindowW(L"BUTTON", L"开机自动启动（后台托盘常驻，无需管理员权限）",
+    st.chk_autostart = CreateWindowW(L"BUTTON", kAutostartLabel,
                                      WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_AUTOCHECKBOX,
                                      S(18), y, S(390), S(22), dlg, reinterpret_cast<HMENU>(static_cast<intptr_t>(kIdAutostartChk)), hinst, nullptr);
     set_font(st.chk_autostart);
     SendMessageW(st.chk_autostart, BM_SETCHECK, platform::IsAutostartEnabled() ? BST_CHECKED : BST_UNCHECKED, 0);
     y += S(38);
 
-    HWND btn_clear = CreateWindowW(L"BUTTON", L"清空本地历史记录", WS_CHILD | WS_VISIBLE | WS_TABSTOP,
+    HWND note = CreateWindowW(L"STATIC", L"发送时，问题和相关截图会提交给 DeepSeek，并保存在本机。",
+                              WS_CHILD | WS_VISIBLE, S(18), y, S(400), S(36), dlg, nullptr, hinst, nullptr);
+    set_font(note);
+    y += S(42);
+    HWND btn_clear = CreateWindowW(L"BUTTON", L"清空历史记录", WS_CHILD | WS_VISIBLE | WS_TABSTOP,
                                    S(18), y, S(136), S(28), dlg, reinterpret_cast<HMENU>(static_cast<intptr_t>(kIdClearHistBtn)), hinst, nullptr);
     HWND btn_save = CreateWindowW(L"BUTTON", L"保存", WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_DEFPUSHBUTTON,
                                   S(254), y, S(74), S(28), dlg, reinterpret_cast<HMENU>(static_cast<intptr_t>(kIdSaveBtn)), hinst, nullptr);
@@ -333,6 +402,7 @@ SettingsResult ShowSettingsDialog(HWND parent, const AppSettings& current_settin
     InvalidateRect(dlg, nullptr, TRUE);
     if (parent) EnableWindow(parent, FALSE);
 
+    SetFocus(st.edit_key);
     MSG m{};
     while (!st.done && GetMessageW(&m, nullptr, 0, 0) > 0) {
         if (!IsDialogMessageW(dlg, &m)) {

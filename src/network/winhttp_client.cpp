@@ -53,7 +53,7 @@ bool WinHttpClient::IsActive() const noexcept {
 }
 
 uint64_t WinHttpClient::StartChatStream(const std::string& api_key,
-                                        const std::vector<Message>& history,
+                                        std::vector<Message> history,
                                         const ChatRequestOptions& options,
                                         StreamCallbacks callbacks) {
     Cancel();
@@ -64,26 +64,8 @@ uint64_t WinHttpClient::StartChatStream(const std::string& api_key,
         gen = next_gen_++;
     }
 
-    if (api_key.empty()) {
-        if (callbacks.on_error) {
-            callbacks.on_error(gen, ParseApiError(401, R"({"error":{"message":"未配置 DeepSeek API Key"}})"));
-        }
-        return 0;
-    }
-
-    std::string body;
-    try {
-        body = BuildChatRequestJson(history, options);
-    } catch (const std::exception& ex) {
-        platform::LogDiagnostic("winhttp_build_json", ex.what());
-        if (callbacks.on_error) {
-            callbacks.on_error(gen, ParseApiError(400, R"({"error":{"message":"构造请求 JSON 失败"}})"));
-        }
-        return 0;
-    } catch (...) {
-        platform::LogDiagnostic("winhttp_build_json", "unknown exception");
-        return 0;
-    }
+    // The UI holds its bridge lock until generation publication. Never call back inline.
+    if (api_key.empty()) return 0;
 
     auto ctx = std::make_shared<StreamContext>();
     ctx->generation = gen;
@@ -93,8 +75,8 @@ uint64_t WinHttpClient::StartChatStream(const std::string& api_key,
     }
 
     try {
-        std::thread([ctx, key = api_key, req_body = std::move(body), cb = std::move(callbacks)]() mutable {
-            WorkerLoop(std::move(ctx), std::move(key), std::move(req_body), std::move(cb));
+        std::thread([ctx, key = api_key, history = std::move(history), options, cb = std::move(callbacks)]() mutable {
+            WorkerLoop(std::move(ctx), std::move(key), std::move(history), options, std::move(cb));
         }).detach();
     } catch (const std::exception& ex) {
         ctx->active.store(false, std::memory_order_release);
@@ -107,7 +89,7 @@ uint64_t WinHttpClient::StartChatStream(const std::string& api_key,
 
 void WinHttpClient::WorkerLoop(std::shared_ptr<StreamContext> ctx,
                                std::string api_key,
-                               std::string request_body,
+                               std::vector<Message> history, ChatRequestOptions options,
                                StreamCallbacks callbacks) {
     const uint64_t gen = ctx->generation;
 
@@ -132,6 +114,10 @@ void WinHttpClient::WorkerLoop(std::shared_ptr<StreamContext> ctx,
 
     try {
 #ifdef _WIN32
+        if (ctx->cancelled.load()) { finish(true); return; }
+        std::string request_body = BuildChatRequestJson(history, options);
+        history.clear();
+        if (ctx->cancelled.load()) { finish(true); return; }
         HINTERNET raw_session = WinHttpOpen(
             L"FlashAsk/1.1 (Windows Native)",
             WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY,
@@ -154,8 +140,9 @@ void WinHttpClient::WorkerLoop(std::shared_ptr<StreamContext> ctx,
             return;
         }
         {
-            std::lock_guard<std::mutex> lock(ctx->handle_mutex);
+            std::unique_lock lock(ctx->handle_mutex);
             if (ctx->cancelled.load(std::memory_order_acquire)) {
+                lock.unlock();  // finish() also locks handle_mutex
                 WinHttpCloseHandle(raw_session);
                 finish(true);
                 return;
@@ -186,8 +173,9 @@ void WinHttpClient::WorkerLoop(std::shared_ptr<StreamContext> ctx,
             return;
         }
         {
-            std::lock_guard<std::mutex> lock(ctx->handle_mutex);
+            std::unique_lock lock(ctx->handle_mutex);
             if (ctx->cancelled.load(std::memory_order_acquire)) {
+                lock.unlock();  // finish() also locks handle_mutex
                 WinHttpCloseHandle(raw_connect);
                 finish(true);
                 return;
@@ -212,8 +200,9 @@ void WinHttpClient::WorkerLoop(std::shared_ptr<StreamContext> ctx,
             return;
         }
         {
-            std::lock_guard<std::mutex> lock(ctx->handle_mutex);
+            std::unique_lock lock(ctx->handle_mutex);
             if (ctx->cancelled.load(std::memory_order_acquire)) {
+                lock.unlock();  // finish() also locks handle_mutex
                 WinHttpCloseHandle(raw_req);
                 finish(true);
                 return;
@@ -221,6 +210,12 @@ void WinHttpClient::WorkerLoop(std::shared_ptr<StreamContext> ctx,
             ctx->request_handle = raw_req;
         }
 
+        DWORD policy = WINHTTP_OPTION_REDIRECT_POLICY_NEVER;
+        if (!WinHttpSetOption(raw_req, WINHTTP_OPTION_REDIRECT_POLICY, &policy, sizeof(policy))) {
+            if (callbacks.on_error) callbacks.on_error(gen, ParseApiError(0, {}));
+            finish(ctx->cancelled.load());
+            return;
+        }
         std::wstring headers =
             L"Content-Type: application/json\r\n"
             L"Accept: text/event-stream\r\n"
@@ -248,6 +243,7 @@ void WinHttpClient::WorkerLoop(std::shared_ptr<StreamContext> ctx,
             return;
         }
 
+        std::string{}.swap(request_body);
         DWORD status_code = 0;
         DWORD status_size = sizeof(status_code);
         WinHttpQueryHeaders(
@@ -278,17 +274,12 @@ void WinHttpClient::WorkerLoop(std::shared_ptr<StreamContext> ctx,
             return;
         }
 
-        bool stream_done = false;
+        StreamOutcome outcome;
         SseParser parser([&](const SseEvent& ev) {
-            if (ctx->cancelled.load(std::memory_order_acquire) || stream_done) return;
+            if (ctx->cancelled.load(std::memory_order_acquire) || outcome.done) return;
             StreamDelta delta = ParseStreamChunk(ev.data);
-            if (delta.is_done) {
-                stream_done = true;
-                return;
-            }
-            if (!delta.parse_error.empty()) {
-                return;
-            }
+            outcome.Observe(delta);
+            if (delta.is_done || !delta.parse_error.empty()) return;
             if (callbacks.on_delta) {
                 callbacks.on_delta(gen, delta);
             }
@@ -296,7 +287,7 @@ void WinHttpClient::WorkerLoop(std::shared_ptr<StreamContext> ctx,
 
         char buf[8192];
         bool network_error = false;
-        while (!ctx->cancelled.load(std::memory_order_acquire) && !stream_done) {
+        while (!ctx->cancelled.load(std::memory_order_acquire) && !outcome.done) {
             DWORD read = 0;
             if (!WinHttpReadData(raw_req, buf, sizeof(buf), &read)) {
                 if (!ctx->cancelled.load(std::memory_order_acquire)) {
@@ -315,12 +306,16 @@ void WinHttpClient::WorkerLoop(std::shared_ptr<StreamContext> ctx,
         }
 
         bool cancelled = ctx->cancelled.load(std::memory_order_acquire);
-        if (network_error && !cancelled && callbacks.on_error) {
-            callbacks.on_error(gen, ParseApiError(0, R"({"error":{"message":"流式连接意外中断"}})"));
+        if (auto failure = outcome.Failure(network_error, parser.malformed_utf8_chunks() != 0);
+            failure && !cancelled && callbacks.on_error) {
+            ApiError err;
+            err.user_friendly_message = failure;
+            err.retryable = true;
+            callbacks.on_error(gen, err);
         }
         finish(cancelled);
 #else
-        (void)request_body;
+        (void)history; (void)options;
         if (callbacks.on_error) {
             callbacks.on_error(gen, ParseApiError(0, R"({"error":{"message":"WinHTTP 仅在 Windows 平台可用"}})"));
         }

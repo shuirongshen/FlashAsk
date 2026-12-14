@@ -59,16 +59,30 @@ UINT GetWindowDpiSafe(HWND hwnd) {
     return dpi > 0 ? dpi : 96;
 }
 
-void CenterWindowOnActiveMonitor(HWND hwnd, int logical_width, int logical_height) {
+HMONITOR ActiveMonitor() {
+    if (HMONITOR mon = MonitorFromWindow(GetForegroundWindow(), MONITOR_DEFAULTTONULL)) return mon;
     POINT cursor{};
-    GetCursorPos(&cursor);
-    HMONITOR mon = MonitorFromPoint(cursor, MONITOR_DEFAULTTONEAREST);
+    return GetCursorPos(&cursor) ? MonitorFromPoint(cursor, MONITOR_DEFAULTTONEAREST)
+                                 : MonitorFromPoint({}, MONITOR_DEFAULTTOPRIMARY);
+}
 
-    MONITORINFO mi{};
-    mi.cbSize = sizeof(mi);
-    RECT work = {0, 0, 1280, 720};
-    if (GetMonitorInfoW(mon, &mi)) {
-        work = mi.rcWork;
+RECT WakeWindowBounds(const RECT& work, UINT dpi, int logical_width, int logical_height) {
+    const int work_width = work.right - work.left;
+    const int work_height = work.bottom - work.top;
+    const int margin = MulDiv(12, dpi, 96);
+    const int width = std::clamp(MulDiv(logical_width, dpi, 96), 1, std::max(1, work_width - 2 * margin));
+    const int height = std::clamp(MulDiv(logical_height, dpi, 96), 1, std::max(1, work_height - 2 * margin));
+    const int bottom_gap = std::min(std::max(margin, MulDiv(work_height, 7, 100)), (work_height - height) / 2);
+    const int left = work.left + (work_width - width) / 2;
+    const int bottom = work.bottom - bottom_gap;
+    return {left, bottom - height, left + width, bottom};
+}
+
+void PlaceWakeWindow(HWND hwnd, HMONITOR mon, int logical_width, int logical_height) {
+    MONITORINFO mi{sizeof(mi)};
+    if (!GetMonitorInfoW(mon, &mi)) {
+        mon = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
+        if (!GetMonitorInfoW(mon, &mi)) return;
     }
 
     // Query DPI of target monitor (Shcore GetDpiForMonitor if available)
@@ -85,18 +99,9 @@ void CenterWindowOnActiveMonitor(HWND hwnd, int logical_width, int logical_heigh
         }
     }
 
-    int phys_w = MulDiv(logical_width, static_cast<int>(dpi), 96);
-    int phys_h = MulDiv(logical_height, static_cast<int>(dpi), 96);
-
-    int work_w = work.right - work.left;
-    int work_h = work.bottom - work.top;
-    phys_w = std::min(phys_w, std::max(320, work_w - 32));
-    phys_h = std::min(phys_h, std::max(240, work_h - 32));
-
-    int x = work.left + (work_w - phys_w) / 2;
-    int y = work.top + (work_h - phys_h) / 3;  // Slightly above vertical center like Spotlight/Everything
-
-    SetWindowPos(hwnd, HWND_TOPMOST, x, y, phys_w, phys_h, SWP_NOACTIVATE);
+    RECT rect = WakeWindowBounds(mi.rcWork, dpi, logical_width, logical_height);
+    SetWindowPos(hwnd, nullptr, rect.left, rect.top, rect.right - rect.left, rect.bottom - rect.top,
+                 SWP_NOACTIVATE | SWP_NOZORDER | SWP_NOCOPYBITS);
 }
 
 bool IsSystemDarkMode() {

@@ -12,11 +12,13 @@
 #include "storage/database.h"
 #include "storage/models.h"
 #include "ui/theme.h"
+#include "ui/edit_hint.h"
 
 #include <d2d1.h>
 #include <dwrite.h>
 #include <windows.h>
 
+#include <shellapi.h>
 #include <atomic>
 #include <memory>
 #include <mutex>
@@ -36,34 +38,26 @@ enum class ChromeBtnId {
     ThinkToggle,
     SearchToggle,
     Send,
-    ClearImage,
-    DeleteConv
+    Remove1, Remove2, Remove3, Remove4, Remove5, Remove6
 };
 
 struct ChromeButton {
     ChromeBtnId id = ChromeBtnId::None;
     D2D1_RECT_F rect{};  // DIP coordinates relative to main window client area
-    bool visible = true;
     bool active = false;
-    bool subtle = false;  // Low-contrast left-rail icons
-    bool circular = false;
     std::wstring tooltip;
+    std::wstring label;
 };
 
-// Main floating Win32 window for FlashAsk ("Everything for AI").
-// - Minimalist rounded Direct2D chrome with vector icon buttons (zero classic Win32 buttons).
-// - Quiet left vertical rail for History (top) & Settings (bottom); clean '×' Hide & New Chat icons at top-right.
-// - Unified rounded composer card at bottom with icon-only toggles (Screenshot, Think, Web Search) & circular Send/Stop button.
-// - Auto-captures the full active monitor BEFORE showing the window when waking from hidden.
-// - IME-safe multi-line input; releases all Direct2D resources on hide for ultra-low idle RAM.
+// History temporarily replaces the reading area and composer without losing the draft.
 class MainWindow {
 public:
     static constexpr UINT kMsgStreamTick = WM_APP + 201;
     static constexpr UINT kMsgStreamFinished = WM_APP + 202;
     static constexpr UINT kMsgWakeExisting = WM_APP + 203;
     static constexpr UINT kMsgCaptureEncoded = WM_APP + 204;
-    static constexpr UINT kMsgFirstCaptureNotice = WM_APP + 205;
     static constexpr UINT_PTR kTimerStreamRepaint = 1;
+    static constexpr UINT_PTR kTimerSearch = 2;
 
     MainWindow(storage::Database& db);
     ~MainWindow();
@@ -74,16 +68,22 @@ public:
     bool Create(HINSTANCE hinst, bool start_hidden);
     HWND hwnd() const noexcept { return hwnd_; }
 
+    bool HandleShortcut(const MSG& msg);
     void ToggleVisibility();
     void ShowAndFocus();
     void HideToTray();
     void ExitApplication();
 
 private:
+    friend struct WindowTest;
     struct AsyncCaptureBridge {
         std::atomic<bool> alive{true};
         HWND hwnd = nullptr;
         std::mutex mutex;
+        // Keep at most the running frame and the latest replacement.
+        bool worker_running = false;
+        uint64_t queued_gen = 0;
+        capture::RawScreenBitmap queued;
         uint64_t completed_gen = 0;
         std::optional<ImageAttachment> completed_image;
         bool has_result = false;
@@ -111,10 +111,19 @@ private:
     static LRESULT CALLBACK StaticWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp);
     static LRESULT CALLBACK ChatViewportProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp);
     static LRESULT CALLBACK InputEditSubclassProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp);
+    static LRESULT CALLBACK HistoryListSubclassProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp,
+                                                   UINT_PTR subclass_id, DWORD_PTR data);
 
     LRESULT HandleMessage(UINT msg, WPARAM wp, LPARAM lp);
     void CreateChildControls(HINSTANCE hinst);
     void LayoutControls();
+    void FitWindow();
+    void SelectWakeGreeting();
+    void UpdateWindowShape();
+    void SetHistoryOpen(bool open);
+    void OpenSelectedConversation();
+    void RemoveAttachment(size_t slot);
+    void CaptureFailed();
     void ApplyTheme();
     void UpdateButtonStates();
     void UpdateAttachmentBar();
@@ -129,10 +138,12 @@ private:
     void UpdateHoverTooltip(ChromeBtnId hovered);
 
     // Conversation & history actions
-    void StartNewConversation();
-    void RefreshHistoryList(const std::string& search_query = {});
+    void StartNewConversation(bool keep_draft = true);
+    void RefreshHistoryList();
     void LoadConversation(int64_t conversation_id);
+    void ShowHistoryMenu(LPARAM position);
     void DeleteSelectedConversation();
+    void DeleteConversation(ConversationSummary item);
 
     // Messaging & streaming
     void SendCurrentInput();
@@ -143,8 +154,8 @@ private:
 
     // Auto-capture on wake & async encoding
     void BeginAsyncEncodeCapture(capture::RawScreenBitmap raw);
+    static void EncodeScreens(std::shared_ptr<AsyncCaptureBridge> bridge);
     void HandleAsyncCaptureCompleted();
-    void CaptureCurrentScreenWithBriefHide();
     void TryPasteClipboardImage();
     void HandleDroppedFiles(HDROP hdrop);
     void ClearPendingImage();
@@ -155,13 +166,13 @@ private:
     void RegisterConfiguredHotkey(bool show_conflict_alert);
 
     // Helpers
-    void ScrollToBottom();
     void OpenImagePreview(const ImageAttachment& img, int64_t key_id);
     void CopyTextToClipboard(const std::string& utf8_text);
 
     storage::Database& db_;
     AppSettings settings_;
     ThemePalette palette_ = LightPalette();
+    EditHint search_hint_;
 
     HINSTANCE hinst_ = nullptr;
     HWND hwnd_ = nullptr;
@@ -169,11 +180,11 @@ private:
     HWND hwnd_input_ = nullptr;
     HWND hwnd_sidebar_list_ = nullptr;
     HWND hwnd_sidebar_search_ = nullptr;
-    HWND hwnd_img_thumb_ = nullptr;
     HWND hwnd_tooltip_ = nullptr;
 
     WNDPROC orig_edit_proc_ = nullptr;
     HFONT ui_font_ = nullptr;
+    HFONT edit_font_ = nullptr;
     HBRUSH bg_brush_ = nullptr;
     HBRUSH sidebar_brush_ = nullptr;
     HBRUSH input_brush_ = nullptr;
@@ -184,25 +195,33 @@ private:
     platform::ComPtr<ID2D1Factory> chrome_d2d_factory_;
     platform::ComPtr<IDWriteFactory> chrome_dwrite_factory_;
     platform::ComPtr<ID2D1DCRenderTarget> chrome_rt_;
-    platform::ComPtr<IDWriteTextFormat> chrome_fmt_title_;
     platform::ComPtr<IDWriteTextFormat> chrome_fmt_small_;
     platform::ComPtr<ID2D1StrokeStyle> stroke_round_;
 
     // Chrome layout geometry (in DIPs)
     std::vector<ChromeButton> buttons_;
     D2D1_RECT_F composer_rect_{};
-    D2D1_RECT_F attach_rect_{};
     D2D1_RECT_F sidebar_search_rect_{};
-    float rail_w_dip_ = 38.0f;
-    float top_h_dip_ = 38.0f;
-    float sidebar_w_dip_ = 0.0f;
-    std::wstring attach_status_text_;
+    D2D1_RECT_F footer_status_rect_{};
+    static constexpr float drag_strip_dip_ = 10.0f;
+    static constexpr int compact_height_ = 124;
+    size_t greeting_index_ = 0;
+    std::vector<D2D1_RECT_F> attachment_slots_;
+    std::wstring hover_text_;
+    std::wstring notice_;
+    bool compact_ = false;
+    bool hold_attachment_space_ = false;
+    bool key_configured_ = false;
+    int pressed_attachment_ = -1;
 
     ChromeBtnId hovered_btn_ = ChromeBtnId::None;
     ChromeBtnId pressed_btn_ = ChromeBtnId::None;
+    bool pressed_stop_ = false;
+    bool pressed_wait_ = false;
     bool mouse_tracking_ = false;
-    bool input_focused_ = false;
-    bool dwm_rounded_ = false;
+    SIZE shape_size_{};
+    int shape_diameter_ = 0;
+    bool placing_wake_window_ = false;
 
     platform::HotkeyManager hotkey_;
     platform::TrayIcon tray_;
@@ -216,6 +235,7 @@ private:
     bool exiting_ = false;
 
     int64_t active_conv_id_ = 0;
+    int pressed_history_row_ = -1;
     std::vector<ConversationSummary> history_items_;
     std::vector<Message> messages_;
 

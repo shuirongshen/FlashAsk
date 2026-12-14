@@ -56,6 +56,10 @@ public:
 
     // Clears all pending images, invalidates any in-flight encode generation, and cancels pending send.
     void Clear();
+    void CancelAutoCapture();
+    void CancelSend() noexcept { send_waiting_ = false; }
+    bool HasAutoCapture() const noexcept { return encoding_ || has_auto_capture_; }
+    size_t AvailableSlots() const noexcept { return kMaxImages - ready_images_.size() - (encoding_ ? 1 : 0); }
 
     // Called when user presses Send.
     // Returns true if an async capture is currently encoding and Send must wait for it.
@@ -136,9 +140,9 @@ struct RawScreenBitmap {
 // - Zero background screen polling/monitoring; all processing stays in memory.
 class ScreenCapture {
 public:
-    // Fast synchronous raw capture of the monitor containing the mouse cursor.
+    // Fast synchronous raw capture of the foreground monitor (cursor fallback).
     // Call BEFORE showing the FlashAsk window so the assistant itself is never captured.
-    static RawScreenBitmap CaptureRawFullScreen();
+    static RawScreenBitmap CaptureRawFullScreen(HMONITOR monitor = nullptr);
 
     // Creates a small GDI thumbnail HBITMAP (caller owns via DeleteObject) for instant UI preview.
     static HBITMAP CreateThumbnailBitmap(HBITMAP src, int src_w, int src_h, int max_w, int max_h);

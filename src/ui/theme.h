@@ -10,28 +10,26 @@
 namespace flashask::ui {
 
 struct ThemePalette {
-    uint32_t bg_window = 0xFFFFFF;
-    uint32_t bg_rail = 0xF7F8FA;
-    uint32_t bg_surface = 0xF7F8FA;
-    uint32_t bg_sidebar = 0xF3F4F6;
-    uint32_t bg_user_bubble = 0xEEF3FF;
-    uint32_t bg_code = 0xF5F6F8;
-    uint32_t bg_thinking = 0xF8F9FB;
-    uint32_t bg_input = 0xF9FAFB;
-    uint32_t bg_hover = 0xECEEF2;
-    uint32_t bg_active_pill = 0xE8F0FE;
-    uint32_t border = 0xE5E7EB;
-    uint32_t border_focus = 0x2563EB;
-    uint32_t text_primary = 0x111827;
-    uint32_t text_secondary = 0x6B7280;
-    uint32_t text_thinking = 0x4B5563;
-    uint32_t icon_muted = 0x9CA3AF;
-    uint32_t icon_normal = 0x4B5563;
-    uint32_t accent = 0x2563EB;
-    uint32_t accent_hover = 0x1D4ED8;
-    uint32_t danger = 0xDC2626;
-    uint32_t chip_bg = 0xEBF2FF;
-    uint32_t chip_text = 0x1E40AF;
+    uint32_t bg_window = 0xF7F7F7;
+    uint32_t bg_surface = 0xECECEC;
+    uint32_t bg_sidebar = 0xF7F7F7;
+    uint32_t bg_user_bubble = 0xECECEC;
+    uint32_t bg_code = 0xEDEDED;
+    uint32_t bg_thinking = 0xF1F1F1;
+    uint32_t bg_input = 0xF0F0F0;
+    uint32_t bg_hover = 0xE3E3E3;
+    uint32_t bg_active_pill = 0xE8E8E8;
+    uint32_t border = 0xDBDBDB;
+    uint32_t text_primary = 0x262626;
+    uint32_t text_secondary = 0x666666;
+    uint32_t text_thinking = 0x676767;
+    uint32_t icon_muted = 0x727272;
+    uint32_t icon_normal = 0x616161;
+    uint32_t accent = 0x262626;
+    uint32_t accent_hover = 0x404040;
+    uint32_t danger = 0xB9362A;
+    uint32_t chip_bg = 0xEBEBEB;
+    uint32_t chip_text = 0x494949;
     bool is_dark = false;
 };
 
@@ -41,28 +39,26 @@ inline ThemePalette LightPalette() {
 
 inline ThemePalette DarkPalette() {
     ThemePalette p;
-    p.bg_window = 0x16181D;
-    p.bg_rail = 0x121418;
-    p.bg_surface = 0x1C1F26;
-    p.bg_sidebar = 0x14161B;
-    p.bg_user_bubble = 0x22304A;
-    p.bg_code = 0x1E222B;
-    p.bg_thinking = 0x1B1E25;
-    p.bg_input = 0x1E2128;
-    p.bg_hover = 0x262B36;
-    p.bg_active_pill = 0x1E2F4D;
-    p.border = 0x2B303B;
-    p.border_focus = 0x4F86F7;
-    p.text_primary = 0xECEFF4;
-    p.text_secondary = 0x9CA3AF;
-    p.text_thinking = 0x9AA4B2;
-    p.icon_muted = 0x646B7A;
-    p.icon_normal = 0x9CA3AF;
-    p.accent = 0x4F86F7;
-    p.accent_hover = 0x3B73E6;
-    p.danger = 0xEF4444;
-    p.chip_bg = 0x1E2D47;
-    p.chip_text = 0x93C5FD;
+    p.bg_window = 0x1C1C1C;
+    p.bg_surface = 0x262626;
+    p.bg_sidebar = 0x1C1C1C;
+    p.bg_user_bubble = 0x333333;
+    p.bg_code = 0x262626;
+    p.bg_thinking = 0x242424;
+    p.bg_input = 0x292929;
+    p.bg_hover = 0x383838;
+    p.bg_active_pill = 0x3D3D3D;
+    p.border = 0x404040;
+    p.text_primary = 0xEDEDED;
+    p.text_secondary = 0xAAAAAA;
+    p.text_thinking = 0xACACAC;
+    p.icon_muted = 0xA0A0A0;
+    p.icon_normal = 0xBEBEBE;
+    p.accent = 0xF5F5F5;
+    p.accent_hover = 0xDADADA;
+    p.danger = 0xFF8980;
+    p.chip_bg = 0x393939;
+    p.chip_text = 0xE2E2E2;
     p.is_dark = true;
     return p;
 }

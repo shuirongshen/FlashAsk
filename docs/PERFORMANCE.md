@@ -1,6 +1,12 @@
 # Performance & Verification Report
 
-All numbers below are strictly measured from actual builds and test runs. No metrics are fabricated or estimated.
+## 1.2.0 本机验证
+
+Windows x64，MSVC 19.51，Release 静态运行库。实际 EXE 1,451,520 字节。使用 dumpbin /dependents 检查到系统 DLL，未发现独立 VC 运行库或第三方 DLL。运行 `.\build.ps1` 可重复构建并执行 CTest。核心 16 组及独立窗口测试通过。测试项目与限制见 [项目审视](REVIEW.md)。
+
+尚未测量真实键盘热唤醒 P50/P95、整晚常驻、内存峰值和实时网络帧率。离屏测试耗时仅代表测试执行时间。
+
+## 以下为历史 1.0.1 交叉编译记录
 
 ## 1. Build & Test Environment
 
@@ -24,27 +30,8 @@ All numbers below are strictly measured from actual builds and test runs. No met
 ### Verified PE Import Table (`FlashAsk.exe`)
 `ADVAPI32.dll`, `d2d1.dll`, `dwmapi.dll`, `DWrite.dll`, `GDI32.dll`, `IMM32.dll`, `KERNEL32.dll`, `msvcrt.dll`, `ole32.dll`, `OLEAUT32.dll`, `SHELL32.dll`, `USER32.dll`, `WINHTTP.dll`.
 
-## 3. Windows Desktop Runtime Benchmarks (Unverified on Windows Host)
+## 下一轮实机测量
 
-Because this release was cross-compiled on a headless Linux build host, live Windows desktop runtime metrics **have not yet been measured on a physical Windows 10/11 machine**:
+用同一台机器、相同缩放比例和相同屏幕内容，分别测试开启与关闭截图。区分热键收到、原图捕获完成、输入框获得焦点、首帧可见、编码完成五个时刻。记录 100 次分布并报告中位数、P95 和最大值。分别记录 Private Bytes、工作集、GDI/USER 对象和句柄。不要在采样前强制清空工作集。
 
-| Metric | Engineering Target | Status | How to Measure on Windows |
-| :--- | :--- | :--- | :--- |
-| Cold Start Time | Minimize | **Unverified on Windows host** | `.\test.ps1 -RunMemoryBench` |
-| Hot Wake Latency (100x P50 / P95) | < 50 ms / P95 < 100 ms | **Unverified on Windows host** | Manual / UIA timing loop pressing `Alt+Space` 100x |
-| Idle Working Set / Private Working Set / Private Bytes | < 10 MB (aim <= 20 MB) | **Unverified on Windows host** | `.\test.ps1 -RunMemoryBench -IdleSeconds 60` or Process Explorer |
-| 10-Minute Idle Average CPU | ~0% | **Unverified on Windows host** | `.\test.ps1 -RunMemoryBench -IdleSeconds 600` |
-| Full-Screen Capture Peak Memory | Reasonable transient spike | **Unverified on Windows host** | Wake with `Alt+Space` (auto-capture ON) on 1080p/4K monitor and inspect Task Manager |
-| 100x Show/Hide Memory Delta (Leak Check) | Near 0 MB growth | **Unverified on Windows host** | Toggle `Alt+Space` 100x and compare Private Bytes before/after |
-| Long Streaming & Long Conversation Scroll | Smooth 30+ fps | **Unverified on Windows host** | Stream multi-screen response with `deepseek-flash` + scroll |
-| Chinese IME Candidate Window (`Enter` safety) | Never sends during composition | **Unverified on Windows host** | Type Pinyin with Microsoft Pinyin / Rime, press `Enter` while candidate bar is open |
-
-## 4. Reproducing on Windows 10 / 11
-
-```powershell
-# 1. Build Release with MSVC + Ninja (or use prebuilt dist\FlashAsk-1.0.1-win64-portable.zip)
-.\build.ps1 -Config Release -Package
-
-# 2. Run unit tests + idle memory & CPU benchmark (600s for 10-minute idle test)
-.\test.ps1 -RunMemoryBench -IdleSeconds 600
-```
+实机测量需要另行执行，构建脚本不会自动控制用户桌面。

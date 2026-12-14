@@ -335,7 +335,12 @@ private:
             if (pos_ < src_.size() && src_[pos_] == '}') ++pos_;
             return inner;
         }
-        return ParseAtom();
+        // Unbraced commands (e.g. nested square roots) bypass ParseExpression.
+        if (depth_ >= kMaxDepth) return MakeText("", MathTextStyle::Upright);
+        ++depth_;
+        MathNode atom = ParseAtom();
+        --depth_;
+        return atom;
     }
 
     MathNode ParseOptionalBracketArg() {
@@ -352,6 +357,7 @@ private:
         std::string_view inside = src_.substr(start, pos_ - start);
         if (pos_ < src_.size() && src_[pos_] == ']') ++pos_;
         LatexParser sub_parser(inside);
+        sub_parser.depth_ = depth_;
         return sub_parser.ParseExpression();
     }
 

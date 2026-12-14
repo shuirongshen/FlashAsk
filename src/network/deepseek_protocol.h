@@ -33,6 +33,26 @@ struct StreamDelta {
     std::string parse_error;
 };
 
+struct StreamOutcome {
+    bool done = false;
+    bool invalid = false;
+    bool truncated = false;
+
+    void Observe(const StreamDelta& delta) {
+        if (done) return;
+        invalid |= !delta.parse_error.empty();
+        truncated |= delta.finish_reason == "length" || delta.finish_reason == "content_filter" ||
+                     delta.finish_reason == "insufficient_system_resource";
+        done = delta.is_done;
+    }
+    const char* Failure(bool network_error, bool malformed_utf8) const {
+        if (invalid || malformed_utf8) return "回复数据异常，内容可能不完整";
+        if (truncated) return "服务端提前结束了回复，内容可能不完整";
+        if (network_error || !done) return "连接中断，已保留收到的内容";
+        return nullptr;
+    }
+};
+
 struct ApiError {
     int http_status = 0;
     std::string code;

@@ -2,7 +2,7 @@
 
 #ifdef _WIN32
 
-#include <cwchar>
+#include <strsafe.h>
 
 namespace flashask::platform {
 
@@ -19,8 +19,7 @@ bool TrayIcon::Create(HWND hwnd, HICON icon, const std::wstring& tooltip) {
     nid_.uFlags = NIF_MESSAGE | NIF_ICON | NIF_TIP;
     nid_.uCallbackMessage = kTrayCallbackMsg;
     nid_.hIcon = icon;
-    wcsncpy(nid_.szTip, tooltip.c_str(), ARRAYSIZE(nid_.szTip) - 1);
-    nid_.szTip[ARRAYSIZE(nid_.szTip) - 1] = L'\0';
+    StringCchCopyW(nid_.szTip, ARRAYSIZE(nid_.szTip), tooltip.c_str());
 
     created_ = Shell_NotifyIconW(NIM_ADD, &nid_) != FALSE;
     return created_;
@@ -57,10 +56,8 @@ void TrayIcon::ShowBalloon(const std::wstring& title, const std::wstring& messag
     NOTIFYICONDATAW info = nid_;
     info.uFlags = NIF_INFO;
     info.dwInfoFlags = NIIF_INFO;
-    wcsncpy(info.szInfoTitle, title.c_str(), ARRAYSIZE(info.szInfoTitle) - 1);
-    info.szInfoTitle[ARRAYSIZE(info.szInfoTitle) - 1] = L'\0';
-    wcsncpy(info.szInfo, message.c_str(), ARRAYSIZE(info.szInfo) - 1);
-    info.szInfo[ARRAYSIZE(info.szInfo) - 1] = L'\0';
+    StringCchCopyW(info.szInfoTitle, ARRAYSIZE(info.szInfoTitle), title.c_str());
+    StringCchCopyW(info.szInfo, ARRAYSIZE(info.szInfo), message.c_str());
     Shell_NotifyIconW(NIM_MODIFY, &info);
 }
 

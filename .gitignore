@@ -22,8 +22,10 @@ cmake-build-*/
 *.ilk
 *.exp
 
-# Release / portable packages
+# Release / portable packages & local history archive
 FlashAsk-*-portable/
+FlashAsk-*-portable.zip
+FlashAsk_History/
 
 # Logs & temporary files
 *.log

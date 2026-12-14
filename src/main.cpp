@@ -84,6 +84,7 @@ int WINAPI wWinMain(HINSTANCE hinst, HINSTANCE, PWSTR cmd_line, int) {
 
         MSG msg{};
         while (GetMessageW(&msg, nullptr, 0, 0) > 0) {
+            if (main_win.HandleShortcut(msg)) continue;
             TranslateMessage(&msg);
             DispatchMessageW(&msg);
         }

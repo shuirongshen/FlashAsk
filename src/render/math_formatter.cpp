@@ -123,7 +123,8 @@ std::string MapBlackboard(std::string_view arg) {
 
 }  // namespace
 
-FormattedMath FormatLatexToUnicode(std::string_view latex) {
+static FormattedMath FormatGroup(std::string_view latex, unsigned depth) {
+    if (depth >= 48) return {std::string(latex), true};
     FormattedMath result;
     std::string out;
     out.reserve(latex.size() * 2);
@@ -156,8 +157,8 @@ FormattedMath FormatLatexToUnicode(std::string_view latex) {
             std::string_view cmd = latex.substr(cmd_start, i - cmd_start);
 
             if (cmd == "frac" || cmd == "dfrac" || cmd == "tfrac") {
-                std::string num = FormatLatexToUnicode(ReadGroup(latex, i)).display_text;
-                std::string den = FormatLatexToUnicode(ReadGroup(latex, i)).display_text;
+                std::string num = FormatGroup(ReadGroup(latex, i), depth + 1).display_text;
+                std::string den = FormatGroup(ReadGroup(latex, i), depth + 1).display_text;
                 bool wrap_num = num.find(' ') != std::string::npos || num.find('+') != std::string::npos || num.find('-') != std::string::npos;
                 bool wrap_den = den.find(' ') != std::string::npos || den.find('+') != std::string::npos || den.find('-') != std::string::npos;
                 if (wrap_num) out.push_back('(');
@@ -181,7 +182,7 @@ FormattedMath FormatLatexToUnicode(std::string_view latex) {
                     std::string sup = ToSuperscript(root, ok);
                     out.append(ok ? sup : std::string(root));
                 }
-                std::string arg = FormatLatexToUnicode(ReadGroup(latex, i)).display_text;
+                std::string arg = FormatGroup(ReadGroup(latex, i), depth + 1).display_text;
                 out.append("√(");
                 out.append(arg);
                 out.push_back(')');
@@ -214,7 +215,7 @@ FormattedMath FormatLatexToUnicode(std::string_view latex) {
         } else if (c == '^' || c == '_') {
             ++i;
             std::string grp = ReadGroup(latex, i);
-            std::string formatted = FormatLatexToUnicode(grp).display_text;
+            std::string formatted = FormatGroup(grp, depth + 1).display_text;
             bool ok = false;
             std::string converted = (c == '^') ? ToSuperscript(formatted, ok) : ToSubscript(formatted, ok);
             if (ok && !converted.empty()) {
@@ -235,6 +236,10 @@ FormattedMath FormatLatexToUnicode(std::string_view latex) {
 
     result.display_text = std::move(out);
     return result;
+}
+
+FormattedMath FormatLatexToUnicode(std::string_view latex) {
+    return FormatGroup(latex, 0);
 }
 
 }  // namespace flashask::render

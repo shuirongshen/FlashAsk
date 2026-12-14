@@ -4,6 +4,7 @@
 #include <nlohmann/json.hpp>
 #include <sqlite3.h>
 
+#include <algorithm>
 #include <chrono>
 #include <filesystem>
 #include <utility>
@@ -218,6 +219,7 @@ bool Database::Open(const std::string& utf8_path, std::string* out_error) {
     Close();
     path_ = utf8_path;
 
+    bool corrupt = false;
     auto open_and_init = [&]() -> bool {
         int flags = SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE | SQLITE_OPEN_FULLMUTEX;
         if (sqlite3_open_v2(utf8_path.c_str(), &db_, flags, nullptr) != SQLITE_OK) {
@@ -226,6 +228,8 @@ bool Database::Open(const std::string& utf8_path, std::string* out_error) {
             return false;
         }
         if (!CheckIntegrity()) {
+            int rc = sqlite3_errcode(db_);
+            corrupt = rc == SQLITE_CORRUPT || rc == SQLITE_NOTADB || rc == SQLITE_ROW;
             if (out_error) *out_error = "SQLite integrity check failed";
             Close();
             return false;
@@ -247,17 +251,22 @@ bool Database::Open(const std::string& utf8_path, std::string* out_error) {
     }
 
     // If not in-memory and existing file is corrupted, quarantine corrupt file and recreate cleanly.
-    if (utf8_path != ":memory:") {
+    if (corrupt && utf8_path != ":memory:") {
         std::error_code ec;
-        std::filesystem::path p(utf8_path);
-        if (std::filesystem::exists(p, ec)) {
-            std::filesystem::path backup = utf8_path + ".corrupt." + std::to_string(NowUnixSeconds());
-            std::filesystem::rename(p, backup, ec);
-            // Also clean stale WAL/SHM sidecars if present
-            std::filesystem::remove(utf8_path + "-wal", ec);
-            std::filesystem::remove(utf8_path + "-shm", ec);
-            return open_and_init();
+        auto from_utf8 = [](const std::string& value) {
+            return std::filesystem::path(std::u8string(value.begin(), value.end()));
+        };
+        auto path = from_utf8(utf8_path);
+        auto backup = from_utf8(utf8_path + ".corrupt." + std::to_string(NowUnixSeconds()));
+        // A live WAL can contain the only copy of committed messages. Leave it for recovery.
+        for (auto suffix : {"-wal", "-shm", "-journal"}) {
+            if (std::filesystem::exists(from_utf8(utf8_path + suffix), ec) || ec) return false;
         }
+        if (std::filesystem::exists(backup, ec) || ec) return false;
+        std::filesystem::rename(path, backup, ec);
+        if (ec) return false;
+        if (out_error) out_error->clear();
+        return open_and_init();
     }
     return false;
 }
@@ -514,6 +523,17 @@ std::vector<Message> Database::GetMessages(int64_t conversation_id, int limit, i
         out.push_back(std::move(m));
     }
     return out;
+}
+
+std::vector<Message> Database::GetRecentMessages(int64_t conversation_id, int limit) const {
+    if (!db_ || limit <= 0) return {};
+    StmtGuard sg;
+    if (sqlite3_prepare_v2(db_, "SELECT COUNT(*) FROM messages WHERE conversation_id=?;",
+                           -1, &sg.stmt, nullptr) != SQLITE_OK) return {};
+    sqlite3_bind_int64(sg.stmt, 1, conversation_id);
+    if (sqlite3_step(sg.stmt) != SQLITE_ROW) return {};
+    int offset = std::max(0, sqlite3_column_int(sg.stmt, 0) - limit);
+    return GetMessages(conversation_id, limit, offset);
 }
 
 int Database::RecoverInterruptedStreams() {

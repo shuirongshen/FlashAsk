@@ -49,6 +49,8 @@ public:
     // Paginated messages for a conversation (chronological order).
     std::vector<Message> GetMessages(int64_t conversation_id, int limit = 200, int offset = 0) const;
 
+    std::vector<Message> GetRecentMessages(int64_t conversation_id, int limit) const;
+
     // Marks any messages left in Streaming status (e.g. after unexpected crash/exit) as Aborted.
     int RecoverInterruptedStreams();
 

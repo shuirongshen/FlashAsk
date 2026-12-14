@@ -35,7 +35,7 @@ public:
     // Starts an asynchronous streaming Chat Completions request.
     // Cancels any previously active request non-blockingly and returns the new generation ID (0 on error).
     uint64_t StartChatStream(const std::string& api_key,
-                             const std::vector<Message>& history,
+                             std::vector<Message> history,
                              const ChatRequestOptions& options,
                              StreamCallbacks callbacks);
 
@@ -59,7 +59,7 @@ private:
 
     static void WorkerLoop(std::shared_ptr<StreamContext> ctx,
                            std::string api_key,
-                           std::string request_body,
+                           std::vector<Message> history, ChatRequestOptions options,
                            StreamCallbacks callbacks);
 
     mutable std::mutex state_mutex_;

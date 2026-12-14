@@ -17,6 +17,8 @@
 #include <unordered_map>
 #include <vector>
 
+namespace flashask::ui { struct WindowTest; }
+
 namespace flashask::render {
 
 enum class HitActionType {
@@ -94,12 +96,12 @@ public:
     void Resize(HWND hwnd, UINT width_px, UINT height_px, float dpi_scale);
 
     // Recomputes layout for dirty messages and renders the visible viewport.
-    void Render(HWND hwnd,
+    bool Render(HWND hwnd,
                 const std::vector<Message>& messages,
                 bool is_streaming,
                 float& io_scroll_y,
                 float& out_total_height,
-                int scroll_to_msg_index = -1);
+                int scroll_to_msg_index = -1, bool follow_tail = false);
 
     // Hit-tests a DIP coordinate (relative to chat viewport top-left) with current scroll_y.
     HitTarget HitTest(float dip_x, float dip_y, float scroll_y) const;
@@ -116,13 +118,14 @@ public:
 
     // Public for MathInlineObject callback
     void DrawMathBox(const MeasuredMathBox& box, float x, float baseline_y);
-    ID2D1HwndRenderTarget* RenderTarget() const noexcept { return rt_.Get(); }
+    ID2D1RenderTarget* RenderTarget() const noexcept { return rt_; }
 
 private:
+    friend struct ui::WindowTest;
+    void BindTarget(ID2D1RenderTarget* target);
     bool EnsureDeviceResources(HWND hwnd);
-    void DrawEmptyState(float width, float height);
     float MeasureAndLayoutMessage(size_t index, const Message& msg, float width, float top_y,
-                                  std::vector<HitTarget>& targets);
+                                  std::vector<HitTarget>& targets, bool can_regenerate);
     void DrawMessage(size_t index, const Message& msg, float width, float top_y,
                      bool is_last_assistant, bool is_streaming);
 
@@ -158,13 +161,22 @@ private:
         std::string language;
         std::string raw_text;
         std::vector<std::vector<std::string>> table_rows;
-        std::vector<InlineSpan> spans;
+        std::vector<std::pair<DWRITE_TEXT_RANGE, std::string>> links;
+    };
+
+    struct Thumbnail {
+        D2D1_RECT_F rect{};  // relative to message top
+        platform::ComPtr<ID2D1BitmapBrush> brush;
+        D2D1_MATRIX_3X2_F transform{};
+        bool attempted = false;
     };
 
     struct MessageLayoutCache {
         int64_t msg_id = 0;
         size_t content_hash = 0;
         size_t reasoning_hash = 0;
+        MessageStatus status = MessageStatus::Complete;
+        bool has_citations = false;
         bool thinking_expanded = false;
         float cached_width = 0.0f;
         float top_y = 0.0f;
@@ -173,16 +185,15 @@ private:
         float thinking_body_h = 0.0f;
         platform::ComPtr<IDWriteTextLayout> thinking_layout;
         std::wstring thinking_wtext;
-        std::vector<platform::ComPtr<ID2D1Bitmap>> thumb_bitmaps;
-        std::vector<bool> thumb_attempted;
-        float user_bubble_w = 0.0f;
-        float user_bubble_h = 0.0f;
+        std::vector<Thumbnail> thumbnails;
+        D2D1_RECT_F user_bubble{};  // relative to message top
         std::vector<CachedBlockLayout> blocks;
     };
 
     platform::ComPtr<ID2D1Factory> d2d_factory_;
     platform::ComPtr<IDWriteFactory> dwrite_factory_;
-    platform::ComPtr<ID2D1HwndRenderTarget> rt_;
+    platform::ComPtr<ID2D1HwndRenderTarget> window_target_;
+    ID2D1RenderTarget* rt_ = nullptr;  // owned by window_target_ or the offscreen test fixture
 
     platform::ComPtr<IDWriteTextFormat> fmt_body_;
     platform::ComPtr<IDWriteTextFormat> fmt_small_;

@@ -103,32 +103,25 @@ Dimensions ComputeFitDimensions(int src_w, int src_h, int max_edge) {
 // --- PendingCaptureState ---
 
 uint64_t PendingCaptureState::BeginAsyncCapture(int raw_width, int raw_height) {
-    ++generation_;
+    CancelAutoCapture();
+    if (AvailableSlots() == 0) return 0;
     encoding_ = true;
-    send_waiting_ = false;
     raw_width_ = raw_width;
     raw_height_ = raw_height;
-    if (has_auto_capture_ && !ready_images_.empty()) {
-        ready_images_.erase(ready_images_.begin());
-    }
-    has_auto_capture_ = false;
     return generation_;
 }
 
 bool PendingCaptureState::CompleteAsyncCapture(uint64_t generation,
                                                std::optional<ImageAttachment> encoded) {
-    if (generation != generation_) {
+    if (!encoding_ || generation != generation_) {
         return false;  // Stale or cancelled generation
     }
     encoding_ = false;
-    if (encoded.has_value()) {
-        if (ready_images_.size() >= kMaxImages) {
-            ready_images_.pop_back();
-        }
+    if (encoded && !encoded->base64_data.empty()) {
         ready_images_.insert(ready_images_.begin(), std::move(*encoded));
         has_auto_capture_ = true;
     }
-    bool should_send = send_waiting_;
+    bool should_send = send_waiting_ && has_auto_capture_;
     send_waiting_ = false;
     return should_send;
 }
@@ -145,23 +138,31 @@ void PendingCaptureState::SetReadyImage(ImageAttachment img) {
 }
 
 bool PendingCaptureState::AddReadyImage(ImageAttachment img) {
-    if (ready_images_.size() >= kMaxImages) return false;
-    raw_width_ = img.width;
-    raw_height_ = img.height;
+    if (AvailableSlots() == 0 || img.base64_data.empty()) return false;
+    CancelSend();
     ready_images_.push_back(std::move(img));
     return true;
 }
 
 void PendingCaptureState::RemoveReadyImage(size_t index) {
     if (index >= ready_images_.size()) return;
+    CancelSend();
     ready_images_.erase(ready_images_.begin() + static_cast<ptrdiff_t>(index));
     if (index == 0 && has_auto_capture_) {
         has_auto_capture_ = false;
     }
-    if (ready_images_.empty()) {
+    if (!encoding_ && ready_images_.empty()) {
         raw_width_ = 0;
         raw_height_ = 0;
     }
+}
+
+void PendingCaptureState::CancelAutoCapture() {
+    ++generation_;
+    encoding_ = false;
+    CancelSend();
+    if (has_auto_capture_) RemoveReadyImage(0);
+    raw_width_ = raw_height_ = 0;
 }
 
 void PendingCaptureState::Clear() {
@@ -242,7 +243,10 @@ bool EncodeWicToMemory(IWICImagingFactory* factory,
 
     HGLOBAL hglobal = nullptr;
     if (FAILED(GetHGlobalFromStream(stream.Get(), &hglobal)) || !hglobal) return false;
-    SIZE_T size = GlobalSize(hglobal);
+    STATSTG stat{};
+    if (FAILED(stream->Stat(&stat, STATFLAG_NONAME))) return false;
+    SIZE_T size = static_cast<SIZE_T>(stat.cbSize.QuadPart);
+    if (size > GlobalSize(hglobal)) return false;
     if (size == 0) return false;
 
     void* ptr = GlobalLock(hglobal);
@@ -265,23 +269,17 @@ struct ScopedComInit {
 
 }  // namespace
 
-RawScreenBitmap ScreenCapture::CaptureRawFullScreen() {
-    // Capture the full active monitor (where cursor resides) synchronously BEFORE window show.
-    POINT cursor{};
-    GetCursorPos(&cursor);
-    HMONITOR mon = MonitorFromPoint(cursor, MONITOR_DEFAULTTONEAREST);
-
+RawScreenBitmap ScreenCapture::CaptureRawFullScreen(HMONITOR mon) {
+    if (!mon) mon = MonitorFromWindow(GetForegroundWindow(), MONITOR_DEFAULTTONULL);
+    if (!mon) {
+        POINT cursor{};
+        if (!GetCursorPos(&cursor)) return {};
+        mon = MonitorFromPoint(cursor, MONITOR_DEFAULTTONEAREST);
+    }
     MONITORINFO mi{};
     mi.cbSize = sizeof(mi);
-    RECT rect{};
-    if (mon && GetMonitorInfoW(mon, &mi)) {
-        rect = mi.rcMonitor;
-    } else {
-        rect.left = GetSystemMetrics(SM_XVIRTUALSCREEN);
-        rect.top = GetSystemMetrics(SM_YVIRTUALSCREEN);
-        rect.right = rect.left + GetSystemMetrics(SM_CXVIRTUALSCREEN);
-        rect.bottom = rect.top + GetSystemMetrics(SM_CYVIRTUALSCREEN);
-    }
+    if (!mon || !GetMonitorInfoW(mon, &mi)) return {};
+    RECT rect = mi.rcMonitor;
 
     int width = rect.right - rect.left;
     int height = rect.bottom - rect.top;

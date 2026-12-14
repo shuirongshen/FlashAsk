@@ -16,6 +16,8 @@
 #include <shlobj.h>
 
 #include <algorithm>
+#include <array>
+#include <random>
 #include <filesystem>
 #include <fstream>
 #include <chrono>
@@ -32,9 +34,78 @@ constexpr const wchar_t* kChatWndClass = L"FlashAskChatViewport";
 constexpr int kIdInputEdit = 2009;
 constexpr int kIdSidebarList = 2010;
 constexpr int kIdSidebarSearch = 2011;
-constexpr int kIdBtnSettingsCmd = 2003;
+constexpr int kHistoryOpenClick = 100;
+using Id = ChromeBtnId;
+bool IsRemove(Id id) { return id >= Id::Remove1 && id <= Id::Remove6; }
+bool Contains(const D2D1_RECT_F& r, float x, float y) {
+    return x >= r.left && y >= r.top && x < r.right && y < r.bottom;
+}
 
 constexpr int kHistoryPageSize = 50;
+
+constexpr std::array kGreetings{
+    L"今天想聊点什么？",
+    L"你好，有什么想聊的？",
+    L"嗨，我在。",
+    L"这次想看看什么？",
+    L"最近在琢磨什么？",
+    L"有什么我能帮忙的？",
+    L"今天从哪儿聊起？",
+    L"有想法了？说来听听。",
+    L"想到什么了？",
+    L"想一起看看吗？",
+    L"今天有什么新想法？",
+    L"有什么想弄明白的？",
+    L"想聊聊手头的事吗？",
+    L"我们从哪儿开始？",
+    L"想一起理理思路吗？",
+};
+
+int HistoryRowAt(HWND list, POINT point) {
+    auto hit = SendMessageW(list, LB_ITEMFROMPOINT, 0, MAKELPARAM(point.x, point.y));
+    int row = LOWORD(hit);
+    RECT rect{};
+    if (HIWORD(hit) || SendMessageW(list, LB_GETITEMRECT, row, reinterpret_cast<LPARAM>(&rect)) == LB_ERR ||
+        !PtInRect(&rect, point)) return -1;
+    return row;
+}
+
+std::filesystem::path PreviewDirectory() {
+    PWSTR local = nullptr;
+    if (FAILED(SHGetKnownFolderPath(FOLDERID_LocalAppData, 0, nullptr, &local)) || !local) return {};
+    std::filesystem::path root(local);
+    CoTaskMemFree(local);
+    return root / L"FlashAsk" / L"preview_cache";
+}
+
+// Restrict both eviction and explicit clearing to our own shot_<id> files.
+bool PrunePreviews(const std::filesystem::path& dir, size_t keep) {
+    if (dir.empty()) return false;
+    std::error_code ec;
+    if (!std::filesystem::exists(dir, ec)) return !ec;
+    auto attrs = GetFileAttributesW(dir.c_str());
+    if (attrs == INVALID_FILE_ATTRIBUTES || (attrs & FILE_ATTRIBUTE_REPARSE_POINT)) return false;
+    std::vector<std::pair<std::filesystem::file_time_type, std::filesystem::path>> list;
+    std::filesystem::directory_iterator iter(dir, ec);
+    for (; !ec && iter != std::filesystem::directory_iterator{}; iter.increment(ec)) {
+        const auto& p = iter->path();
+        if (p.extension() != L".png" && p.extension() != L".jpg") continue;
+        auto stem = p.stem().wstring();
+        if (!stem.starts_with(L"shot_") || stem.size() <= 5 ||
+            stem.find_first_not_of(L"-0123456789", 5) != std::wstring::npos) continue;
+        if (!iter->is_regular_file(ec)) continue;
+        auto stamp = iter->last_write_time(ec);
+        if (!ec) list.emplace_back(stamp, p);
+    }
+    if (ec) return false;
+    std::sort(list.begin(), list.end());
+    bool ok = true;
+    for (size_t i = 0; i + keep < list.size(); ++i) {
+        std::filesystem::remove(list[i].second, ec);
+        if (ec) ok = false;
+    }
+    return ok;
+}
 
 int64_t NowSec() {
     using namespace std::chrono;
@@ -43,7 +114,7 @@ int64_t NowSec() {
 
 }  // namespace
 
-MainWindow::MainWindow(storage::Database& db) : db_(db) {
+MainWindow::MainWindow(storage::Database& db) : db_(db), greeting_index_(kGreetings.size()) {
     settings_ = db_.LoadSettings();
     if (settings_.follow_system_theme) {
         settings_.dark_theme = platform::IsSystemDarkMode();
@@ -66,6 +137,7 @@ MainWindow::~MainWindow() {
     ReleaseChromeResources();
     renderer_.ReleaseDeviceResources();
     SetThumbnailBitmap(nullptr);
+    if (edit_font_) DeleteObject(edit_font_);
     if (ui_font_) DeleteObject(ui_font_);
     if (bg_brush_) DeleteObject(bg_brush_);
     if (sidebar_brush_) DeleteObject(sidebar_brush_);
@@ -89,7 +161,8 @@ bool MainWindow::Create(HINSTANCE hinst, bool start_hidden) {
     wc.lpfnWndProc = StaticWndProc;
     wc.hInstance = hinst_;
     wc.hIcon = app_icon_;
-    wc.hIconSm = app_icon_;
+    wc.hIconSm = static_cast<HICON>(LoadImageW(hinst_, MAKEINTRESOURCEW(101), IMAGE_ICON,
+        GetSystemMetrics(SM_CXSMICON), GetSystemMetrics(SM_CYSMICON), LR_SHARED));
     wc.hCursor = LoadCursorW(nullptr, IDC_ARROW);
     wc.hbrBackground = nullptr;
     wc.lpszClassName = kMainWndClass;
@@ -107,7 +180,7 @@ bool MainWindow::Create(HINSTANCE hinst, bool start_hidden) {
     hwnd_ = CreateWindowExW(
         WS_EX_TOOLWINDOW | WS_EX_TOPMOST,
         kMainWndClass,
-        L"FlashAsk",
+        L"",
         WS_POPUP | WS_THICKFRAME | WS_CLIPCHILDREN,
         CW_USEDEFAULT, CW_USEDEFAULT,
         settings_.window_width, settings_.window_height,
@@ -117,22 +190,17 @@ bool MainWindow::Create(HINSTANCE hinst, bool start_hidden) {
     capture_bridge_->hwnd = hwnd_;
     stream_bridge_->hwnd = hwnd_;
 
+    key_configured_ = security::CredentialStore::HasApiKey();
     CreateChildControls(hinst_);
     ApplyTheme();
-    platform::CenterWindowOnActiveMonitor(hwnd_, settings_.window_width, settings_.window_height);
+    UpdateWindowShape();
     LayoutControls();
 
-    tray_.Create(hwnd_, app_icon_, L"FlashAsk — AI is one keystroke away");
+    tray_.Create(hwnd_, wc.hIconSm ? wc.hIconSm : app_icon_, L"FlashAsk");
     RegisterConfiguredHotkey(true);
-
-    // Load latest conversation summary list lazily (first page only)
-    RefreshHistoryList();
 
     if (!start_hidden) {
         ShowAndFocus();
-        if (!security::CredentialStore::HasApiKey()) {
-            PostMessageW(hwnd_, WM_COMMAND, MAKEWPARAM(kIdBtnSettingsCmd, BN_CLICKED), 0);
-        }
     } else {
         visible_ = false;
         ShowWindow(hwnd_, SW_HIDE);
@@ -148,23 +216,24 @@ void MainWindow::CreateChildControls(HINSTANCE hinst) {
 
     // Borderless themed sidebar search & list (rounded search pill drawn by Direct2D chrome)
     hwnd_sidebar_search_ = mk(L"EDIT", L"", WS_CHILD | ES_AUTOHSCROLL, 0, kIdSidebarSearch);
-    SendMessageW(hwnd_sidebar_search_, EM_SETCUEBANNER, TRUE, reinterpret_cast<LPARAM>(L"搜索历史..."));
+    search_hint_.Attach(hwnd_sidebar_search_, palette_, L"搜索历史…");
     hwnd_sidebar_list_ = mk(L"LISTBOX", L"",
-                            WS_CHILD | LBS_NOTIFY | LBS_NOINTEGRALHEIGHT,
+                            WS_CHILD | LBS_NOTIFY | LBS_NOINTEGRALHEIGHT | LBS_OWNERDRAWFIXED | LBS_HASSTRINGS | WS_VSCROLL,
                             0, kIdSidebarList);
+    SetWindowSubclass(hwnd_sidebar_list_, HistoryListSubclassProc, 0, reinterpret_cast<DWORD_PTR>(this));
 
     hwnd_chat_ = CreateWindowExW(
         0, kChatWndClass, L"",
         WS_CHILD | WS_VISIBLE | WS_CLIPSIBLINGS,
         0, 0, 100, 100, hwnd_, nullptr, hinst, this);
 
-    hwnd_img_thumb_ = mk(L"STATIC", L"", WS_CHILD | SS_BITMAP | SS_CENTERIMAGE, 0, 0);
+
 
     // Borderless multi-line input (no WS_EX_CLIENTEDGE, no glaring white WS_VSCROLL bar)
     hwnd_input_ = mk(L"EDIT", L"",
                      WS_CHILD | WS_VISIBLE | ES_MULTILINE | ES_AUTOVSCROLL | ES_WANTRETURN,
                      0, kIdInputEdit);
-    SendMessageW(hwnd_input_, EM_SETCUEBANNER, TRUE, reinterpret_cast<LPARAM>(L"输入问题，回车发送..."));
+    SendMessageW(hwnd_input_, EM_SETLIMITTEXT, 131072, 0);
     SetWindowLongPtrW(hwnd_input_, GWLP_USERDATA, reinterpret_cast<LONG_PTR>(this));
     orig_edit_proc_ = reinterpret_cast<WNDPROC>(
         SetWindowLongPtrW(hwnd_input_, GWLP_WNDPROC, reinterpret_cast<LONG_PTR>(InputEditSubclassProc)));
@@ -197,23 +266,10 @@ void MainWindow::ApplyTheme() {
     palette_ = settings_.dark_theme ? DarkPalette() : LightPalette();
     renderer_.SetTheme(palette_);
 
-    BOOL dark = palette_.is_dark ? TRUE : FALSE;
-    DwmSetWindowAttribute(hwnd_, 20 /* DWMWA_USE_IMMERSIVE_DARK_MODE */, &dark, sizeof(dark));
-    DWORD corner = 2 /* DWMWCP_ROUND */;
-    HRESULT hr_corner = DwmSetWindowAttribute(hwnd_, 33 /* DWMWA_WINDOW_CORNER_PREFERENCE */, &corner, sizeof(corner));
-    dwm_rounded_ = SUCCEEDED(hr_corner);
-    BOOL no_transitions = TRUE;
-    DwmSetWindowAttribute(hwnd_, 3 /* DWMWA_TRANSITIONS_FORCEDISABLED */, &no_transitions, sizeof(no_transitions));
-
-    HBRUSH new_bg = CreateSolidBrush(ToColorRef(palette_.bg_window));
-    SetClassLongPtrW(hwnd_, GCLP_HBRBACKGROUND, reinterpret_cast<LONG_PTR>(new_bg));
-    if (hwnd_chat_) {
-        SetClassLongPtrW(hwnd_chat_, GCLP_HBRBACKGROUND, reinterpret_cast<LONG_PTR>(new_bg));
-    }
     if (bg_brush_) DeleteObject(bg_brush_);
     if (sidebar_brush_) DeleteObject(sidebar_brush_);
     if (input_brush_) DeleteObject(input_brush_);
-    bg_brush_ = new_bg;
+    bg_brush_ = CreateSolidBrush(ToColorRef(palette_.bg_window));
     sidebar_brush_ = CreateSolidBrush(ToColorRef(palette_.bg_sidebar));
     input_brush_ = CreateSolidBrush(ToColorRef(palette_.bg_input));
 
@@ -221,9 +277,15 @@ void MainWindow::ApplyTheme() {
     if (ui_font_) DeleteObject(ui_font_);
     ui_font_ = CreateFontW(-MulDiv(14, static_cast<int>(dpi), 96), 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE,
                            DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS,
-                           CLEARTYPE_QUALITY, DEFAULT_PITCH | FF_SWISS, L"Microsoft YaHei UI");
+                           ANTIALIASED_QUALITY, DEFAULT_PITCH | FF_SWISS, L"Microsoft YaHei UI");
 
-    HWND ctrls[] = {hwnd_sidebar_search_, hwnd_sidebar_list_, hwnd_input_};
+    if (edit_font_) DeleteObject(edit_font_);
+    edit_font_ = CreateFontW(-MulDiv(16, dpi, 96), 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE,
+                             DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS,
+                             ANTIALIASED_QUALITY, DEFAULT_PITCH | FF_SWISS, L"Microsoft YaHei UI");
+    SendMessageW(hwnd_input_, WM_SETFONT, reinterpret_cast<WPARAM>(edit_font_), TRUE);
+    SendMessageW(hwnd_sidebar_list_, LB_SETITEMHEIGHT, 0, MulDiv(40, dpi, 96));
+    HWND ctrls[] = {hwnd_sidebar_search_, hwnd_sidebar_list_};
     for (HWND c : ctrls) {
         if (c) SendMessageW(c, WM_SETFONT, reinterpret_cast<WPARAM>(ui_font_), TRUE);
     }
@@ -236,225 +298,161 @@ void MainWindow::ApplyTheme() {
 void MainWindow::UpdateButtonStates() {
     for (auto& b : buttons_) {
         switch (b.id) {
-            case ChromeBtnId::History:
-                b.active = sidebar_open_;
-                b.tooltip = sidebar_open_ ? L"收起历史记录" : L"历史记录";
-                break;
-            case ChromeBtnId::Settings:
-                b.active = false;
-                b.tooltip = L"设置";
-                break;
-            case ChromeBtnId::NewChat:
-                b.active = false;
-                b.tooltip = L"新建对话 (Ctrl+N)";
-                break;
-            case ChromeBtnId::Hide:
-                b.active = false;
-                b.tooltip = L"隐藏 (Esc)";
-                break;
-            case ChromeBtnId::CaptureToggle:
+            case Id::CaptureToggle:
                 b.active = settings_.auto_capture_enabled;
-                b.tooltip = settings_.auto_capture_enabled
-                    ? L"附带截屏：已开启（点击关闭）"
-                    : L"附带截屏：已关闭（点击开启）";
+                b.tooltip = b.active ? L"关闭自动截图，移除本次自动截图" : L"开启自动截图，下次唤醒时生效";
                 break;
-            case ChromeBtnId::ThinkToggle:
+            case Id::ThinkToggle:
                 b.active = settings_.thinking_enabled;
-                b.tooltip = settings_.thinking_enabled
-                    ? L"深度思考：已开启"
-                    : L"深度思考：已关闭";
+                b.tooltip = b.active ? L"关闭深度思考" : L"开启深度思考";
                 break;
-            case ChromeBtnId::SearchToggle:
+            case Id::SearchToggle:
                 b.active = settings_.web_search_enabled;
-                b.tooltip = settings_.web_search_enabled
-                    ? L"联网搜索：已开启"
-                    : L"联网搜索：已关闭";
+                b.tooltip = b.active ? L"关闭联网搜索" : L"开启联网搜索";
                 break;
-            case ChromeBtnId::Send:
-                b.active = stream_running_;
-                if (stream_running_) b.tooltip = L"停止生成";
-                else if (capture_state_.IsSendWaiting()) b.tooltip = L"正在处理截图...";
-                else b.tooltip = L"发送 (Enter)";
+            case Id::Send:
+                b.tooltip = stream_running_ ? L"停止生成" : capture_state_.IsSendWaiting()
+                    ? L"取消等待" : L"发送 (Enter)";
                 break;
-            case ChromeBtnId::ClearImage:
-                b.visible = capture_state_.HasAnyAttachment();
-                b.tooltip = L"移除当前截图";
-                break;
-            case ChromeBtnId::DeleteConv:
-                b.visible = sidebar_open_;
-                b.tooltip = L"删除选中对话";
-                break;
-            default:
-                break;
+            default: break;
         }
     }
-    if (hwnd_ && visible_) {
+    if (visible_) {
         InvalidateRect(hwnd_, nullptr, FALSE);
+        if (!GetWindowTextLengthW(hwnd_input_)) InvalidateRect(hwnd_input_, nullptr, TRUE);
     }
 }
 
 void MainWindow::SetThumbnailBitmap(HBITMAP thumb) {
-    if (hwnd_img_thumb_) {
-        SendMessageW(hwnd_img_thumb_, STM_SETIMAGE, IMAGE_BITMAP, reinterpret_cast<LPARAM>(thumb));
-    }
-    if (thumb_bitmap_) {
-        DeleteObject(thumb_bitmap_);
-    }
+    if (thumb_bitmap_) DeleteObject(thumb_bitmap_);
     thumb_bitmap_ = thumb;
 }
 
 void MainWindow::UpdateAttachmentBar() {
-    bool show_bar = capture_state_.HasAnyAttachment();
-    ShowWindow(hwnd_img_thumb_, (show_bar && thumb_bitmap_ != nullptr) ? SW_SHOW : SW_HIDE);
-
-    if (capture_state_.IsEncoding()) {
-        size_t existing = capture_state_.ImageCount();
-        attach_status_text_ = L"已捕获屏幕 (" + std::to_wstring(capture_state_.RawWidth()) + L"×" +
-                              std::to_wstring(capture_state_.RawHeight()) + L") 编码中...";
-        if (existing > 0) {
-            attach_status_text_ += L"（另含 " + std::to_wstring(existing) + L" 张）";
-        }
-    } else if (capture_state_.HasReadyImage()) {
-        const auto& imgs = capture_state_.ReadyImages();
-        if (imgs.size() == 1) {
-            const auto& img = imgs[0];
-            attach_status_text_ = L"已附带 1 张 · " + std::to_wstring(img.width) + L"×" +
-                                  std::to_wstring(img.height) + L" · " +
-                                  std::to_wstring(std::max<size_t>(1, img.raw_bytes / 1024)) +
-                                  L" KB（可粘贴/拖入多图）";
-        } else {
-            size_t total_kb = 0;
-            for (const auto& img : imgs) total_kb += std::max<size_t>(1, img.raw_bytes / 1024);
-            attach_status_text_ = L"已附带 " + std::to_wstring(imgs.size()) + L" 张图片 · 共 " +
-                                  std::to_wstring(total_kb) + L" KB（最多 " +
-                                  std::to_wstring(capture::PendingCaptureState::kMaxImages) + L" 张）";
-        }
-    } else {
-        attach_status_text_.clear();
-    }
+    if (capture_state_.HasAnyAttachment()) hold_attachment_space_ = false;
+    if (visible_) FitWindow();
     LayoutControls();
 }
 
+// Keep the bottom edge steady as capture and the reading area open or close.
+void MainWindow::FitWindow() {
+    RECT r{};
+    if (!GetWindowRect(hwnd_, &r)) return;
+    bool compact = messages_.empty() && !sidebar_open_;
+    if (!compact && !compact_) return;
+    compact_ = compact;
+    int dips = compact ? compact_height_ + (capture_state_.HasAnyAttachment() || hold_attachment_space_ ? 42 : 0)
+                       : settings_.window_height;
+    int height = MulDiv(dips, platform::GetWindowDpiSafe(hwnd_), 96);
+    MONITORINFO mi{sizeof(mi)};
+    if (!GetMonitorInfoW(MonitorFromWindow(hwnd_, MONITOR_DEFAULTTONEAREST), &mi)) return;
+    height = std::min<int>(height, mi.rcWork.bottom - mi.rcWork.top);
+    int y = std::clamp<int>(r.bottom - height, mi.rcWork.top, mi.rcWork.bottom - height);
+    if (r.bottom - r.top != height || y != r.top)
+        SetWindowPos(hwnd_, nullptr, r.left, y, r.right - r.left, height,
+                     SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOCOPYBITS);
+}
+
+void MainWindow::UpdateWindowShape() {
+    RECT rect{};
+    GetClientRect(hwnd_, &rect);
+    const SIZE size{rect.right, rect.bottom};
+    const int diameter = MulDiv(32, platform::GetWindowDpiSafe(hwnd_), 96);
+    if (size.cx <= 0 || size.cy <= 0) return;
+    if (size.cx == shape_size_.cx && size.cy == shape_size_.cy && diameter == shape_diameter_) return;
+
+    HRGN region = CreateRoundRectRgn(0, 0, size.cx, size.cy, diameter, diameter);
+    if (!region) return;
+    // SetWindowRgn takes ownership on success, and may send window-position messages.
+    shape_size_ = size;
+    shape_diameter_ = diameter;
+    if (!SetWindowRgn(hwnd_, region, IsWindowVisible(hwnd_))) {
+        DeleteObject(region);
+        shape_size_ = {};
+    }
+}
+
 void MainWindow::LayoutControls() {
-    if (!hwnd_) return;
+    if (!hwnd_input_ || !hwnd_chat_) return;
     RECT rc{};
     GetClientRect(hwnd_, &rc);
-    int W_px = rc.right - rc.left;
-    int H_px = rc.bottom - rc.top;
-    if (W_px <= 0 || H_px <= 0) return;
-
-    UINT dpi = platform::GetWindowDpiSafe(hwnd_);
-    float scale = static_cast<float>(dpi) / 96.0f;
-    auto P = [scale](float dip) { return static_cast<int>(std::lround(dip * scale)); };
-
-
-    float W = static_cast<float>(W_px) / scale;
-    float H = static_cast<float>(H_px) / scale;
-
-    rail_w_dip_ = 38.0f;
-    top_h_dip_ = 38.0f;
-    sidebar_w_dip_ = sidebar_open_ ? 186.0f : 0.0f;
-
-    // Rebuild interactive chrome buttons in DIP coordinates
+    float scale = platform::GetWindowDpiSafe(hwnd_) / 96.0f;
+    auto P = [scale](float v) { return static_cast<int>(std::lround(v * scale)); };
+    auto place = [&](HWND child, int x, int y, int width, int height) {
+        RECT current{};
+        GetWindowRect(child, &current);
+        MapWindowPoints(nullptr, hwnd_, reinterpret_cast<POINT*>(&current), 2);
+        const RECT next{x, y, x + width, y + height};
+        if (!EqualRect(&current, &next))
+            SetWindowPos(child, nullptr, x, y, width, height, SWP_NOZORDER | SWP_NOACTIVATE);
+    };
+    float W = rc.right / scale, H = rc.bottom / scale;
+    if (W <= 0 || H <= 0) return;
     buttons_.clear();
+    attachment_slots_.clear();
+    auto add = [&](Id id, float x, float y, float w, float h, const wchar_t* tip,
+                   const wchar_t* label = L"", bool active = false) {
+        buttons_.push_back({id, D2D1::RectF(x, y, x + w, y + h), active, tip, label});
+    };
+    const float bottom = H - (compact_ ? 6.0f : 12.0f);
+    const float toolbar_y = bottom - 36.0f;
+    float nav_x = W - 42.0f;
+    if (!sidebar_open_) {
+        add(Id::Send, W-48, toolbar_y, 32, 32, L"");
+        nav_x = W - 80.0f;
+    }
+    add(Id::Hide, nav_x, toolbar_y, 28, 32, L"收起并返回原窗口 (Esc)");
+    nav_x -= 30;
+    add(Id::Settings, nav_x, toolbar_y, 28, 32, key_configured_ ? L"设置" : L"设置 · 配置密钥");
+    nav_x -= 30;
+    add(Id::History, nav_x, toolbar_y, 28, 32,
+        sidebar_open_ ? L"返回 (Esc)" : L"历史记录 (Ctrl+H)", L"", sidebar_open_);
+    if (!messages_.empty() || sidebar_open_) {
+        nav_x -= 30;
+        add(Id::NewChat, nav_x, toolbar_y, 28, 32, L"新对话，保留当前草稿 (Ctrl+N)");
+    }
 
-    // 1. Quiet left rail: History (top) & Settings (bottom) — unobtrusive monochrome icons
-    buttons_.push_back({ChromeBtnId::History,
-                        D2D1::RectF(5.0f, 44.0f, 33.0f, 72.0f),
-                        true, sidebar_open_, true, false, L"历史记录"});
-    buttons_.push_back({ChromeBtnId::Settings,
-                        D2D1::RectF(5.0f, H - 38.0f, 33.0f, H - 10.0f),
-                        true, false, true, false, L"设置"});
-
-    // 2. Top-right minimalist icons: New Chat & clean '×' Hide
-    buttons_.push_back({ChromeBtnId::Hide,
-                        D2D1::RectF(W - 36.0f, 5.0f, W - 8.0f, 33.0f),
-                        true, false, false, false, L"隐藏 (Esc)"});
-    buttons_.push_back({ChromeBtnId::NewChat,
-                        D2D1::RectF(W - 68.0f, 5.0f, W - 40.0f, 33.0f),
-                        true, false, false, false, L"新建对话 (Ctrl+N)"});
-
-    // 3. Optional collapsible history drawer next to left rail
-    ShowWindow(hwnd_sidebar_search_, sidebar_open_ ? SW_SHOW : SW_HIDE);
-    ShowWindow(hwnd_sidebar_list_, sidebar_open_ ? SW_SHOW : SW_HIDE);
+    ShowWindow(hwnd_sidebar_search_, sidebar_open_ ? SW_SHOWNA : SW_HIDE);
+    ShowWindow(hwnd_sidebar_list_, sidebar_open_ && !history_items_.empty() ? SW_SHOWNA : SW_HIDE);
+    ShowWindow(hwnd_input_, sidebar_open_ ? SW_HIDE : SW_SHOWNA);
+    bool reading = !sidebar_open_ && !messages_.empty();
+    ShowWindow(hwnd_chat_, reading ? SW_SHOWNA : SW_HIDE);
     if (sidebar_open_) {
-        float sx = rail_w_dip_ + 8.0f;
-        float sw = sidebar_w_dip_ - 16.0f;
-        sidebar_search_rect_ = D2D1::RectF(sx, top_h_dip_ + 6.0f, sx + sw, top_h_dip_ + 34.0f);
-        MoveWindow(hwnd_sidebar_search_,
-                   P(sx + 8.0f), P(top_h_dip_ + 11.0f),
-                   P(sw - 16.0f), P(18.0f), TRUE);
-
-        float list_top = top_h_dip_ + 42.0f;
-        float list_h = std::max(40.0f, H - list_top - 42.0f);
-        MoveWindow(hwnd_sidebar_list_, P(sx), P(list_top), P(sw), P(list_h), TRUE);
-
-        buttons_.push_back({ChromeBtnId::DeleteConv,
-                            D2D1::RectF(sx + sw - 28.0f, H - 36.0f, sx + sw, H - 8.0f),
-                            true, false, true, false, L"删除选中对话"});
+        sidebar_search_rect_ = D2D1::RectF(18, 12, W-18, 50);
+        place(hwnd_sidebar_search_, P(32), P(20), P(W-64), P(22));
+        place(hwnd_sidebar_list_, P(18), P(59), P(W-36), P(std::max(1.f, toolbar_y - 65)));
     } else {
-        sidebar_search_rect_ = D2D1::RectF(0, 0, 0, 0);
-    }
-
-    // 4. Main chat + unified rounded composer card
-    float main_x = rail_w_dip_ + sidebar_w_dip_;
-    float main_w = std::max(220.0f, W - main_x);
-    float card_pad = 12.0f;
-
-    bool has_attach = capture_state_.HasAnyAttachment();
-    float attach_h = has_attach ? 36.0f : 0.0f;
-    float edit_h = 46.0f;
-    float toolbar_h = 36.0f;
-    float card_h = attach_h + edit_h + toolbar_h + 14.0f;
-    float card_bottom = H - 12.0f;
-    float card_top = card_bottom - card_h;
-
-    composer_rect_ = D2D1::RectF(main_x + card_pad, card_top, main_x + main_w - card_pad, card_bottom);
-
-    float chat_h = std::max(60.0f, card_top - top_h_dip_ - 6.0f);
-    MoveWindow(hwnd_chat_, P(main_x), P(top_h_dip_), P(main_w), P(chat_h), TRUE);
-    renderer_.Resize(hwnd_chat_, static_cast<UINT>(P(main_w)), static_cast<UINT>(P(chat_h)), scale);
-
-    float inner_l = composer_rect_.left + 12.0f;
-    float inner_r = composer_rect_.right - 12.0f;
-    float cur_y = composer_rect_.top + 8.0f;
-
-    // Optional compact screenshot preview strip inside top of composer card
-    if (has_attach) {
-        attach_rect_ = D2D1::RectF(inner_l, cur_y, inner_r, cur_y + 30.0f);
-        if (thumb_bitmap_) {
-            MoveWindow(hwnd_img_thumb_, P(inner_l + 4.0f), P(cur_y + 3.0f), P(44.0f), P(24.0f), TRUE);
+        const bool room_for_attachments = capture_state_.HasAnyAttachment() || hold_attachment_space_;
+        float top = reading ? bottom - 114 - (room_for_attachments ? 42 : 0) : 0.0f;
+        composer_rect_ = D2D1::RectF(12, top, W-12, bottom);
+        if (reading) {
+            int h = std::max(1, P(top-6) - P(drag_strip_dip_));
+            place(hwnd_chat_, 1, P(drag_strip_dip_), rc.right-2, h);
+            renderer_.Resize(hwnd_chat_, rc.right-2, h, scale);
         }
-        buttons_.push_back({ChromeBtnId::ClearImage,
-                            D2D1::RectF(inner_r - 26.0f, cur_y + 3.0f, inner_r - 2.0f, cur_y + 27.0f),
-                            true, false, true, false, L"移除当前截图"});
-        cur_y += attach_h;
-    } else {
-        attach_rect_ = D2D1::RectF(0, 0, 0, 0);
+        float edit_top = top + 14;
+        if (capture_state_.HasAnyAttachment()) {
+            const auto& state = capture_state_;
+            size_t n = state.ImageCount() + (state.IsEncoding() ? 1 : 0);
+            float sx = reading ? 25.0f : 16.0f, sy = top + 12;
+            float slot = std::min(n == 1 ? 171.f : 113.f, (W - 56 - static_cast<float>(n - 1)*5) / static_cast<float>(n));
+            for (size_t i=0; i<n; ++i) {
+                attachment_slots_.push_back(D2D1::RectF(sx, sy, sx+slot, sy+34));
+                add(static_cast<Id>(static_cast<int>(Id::Remove1)+i), sx+slot-27, sy+4,
+                    26, 26, i == 0 && state.HasAutoCapture() ? L"仅移除本次截图" : L"移除这张图片");
+                sx += slot+5;
+            }
+            edit_top += 42;
+        }
+        const float edit_x = reading ? 25.0f : 13.0f;
+        place(hwnd_input_, P(edit_x), P(edit_top), P(W - 2*edit_x),
+                   P(std::max(24.f, toolbar_y - 6 - edit_top)));
+        const float tool_x = reading ? 20.0f : 8.0f;
+        add(Id::CaptureToggle, tool_x, toolbar_y, 63, 32, L"每次唤醒时截取前台窗口所在整屏", L"截图");
+        add(Id::ThinkToggle, tool_x + 66, toolbar_y, 63, 32, L"切换深度思考", L"思考");
+        add(Id::SearchToggle, tool_x + 132, toolbar_y, 63, 32, L"切换联网搜索", L"联网");
+        footer_status_rect_ = D2D1::RectF(tool_x+204, toolbar_y, nav_x-6, toolbar_y+32);
     }
-
-    // Borderless multi-line input inside rounded composer card
-    MoveWindow(hwnd_input_, P(inner_l), P(cur_y), P(inner_r - inner_l), P(edit_h), TRUE);
-
-    // Bottom icon bar inside composer card: Screenshot, Think, Web Search (left) & Send/Stop (right)
-    float tb_y = composer_rect_.bottom - 36.0f;
-    float bx = inner_l - 2.0f;
-    buttons_.push_back({ChromeBtnId::CaptureToggle,
-                        D2D1::RectF(bx, tb_y, bx + 30.0f, tb_y + 30.0f),
-                        true, settings_.auto_capture_enabled, false, false, L""});
-    bx += 36.0f;
-    buttons_.push_back({ChromeBtnId::ThinkToggle,
-                        D2D1::RectF(bx, tb_y, bx + 30.0f, tb_y + 30.0f),
-                        true, settings_.thinking_enabled, false, false, L""});
-    bx += 36.0f;
-    buttons_.push_back({ChromeBtnId::SearchToggle,
-                        D2D1::RectF(bx, tb_y, bx + 30.0f, tb_y + 30.0f),
-                        true, settings_.web_search_enabled, false, false, L""});
-
-    buttons_.push_back({ChromeBtnId::Send,
-                        D2D1::RectF(inner_r - 30.0f, tb_y, inner_r, tb_y + 30.0f),
-                        true, stream_running_, false, true, L""});
-
     UpdateButtonStates();
 
     if (chrome_rt_) {
@@ -493,20 +491,11 @@ bool MainWindow::EnsureChromeResources() {
             return false;
         }
     }
-    if (!chrome_fmt_title_) {
-        chrome_dwrite_factory_->CreateTextFormat(
-            L"Microsoft YaHei UI", nullptr, DWRITE_FONT_WEIGHT_SEMI_BOLD,
-            DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_STRETCH_NORMAL,
-            13.0f, L"zh-cn", chrome_fmt_title_.Put());
-        if (chrome_fmt_title_) {
-            chrome_fmt_title_->SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
-        }
-    }
     if (!chrome_fmt_small_) {
         chrome_dwrite_factory_->CreateTextFormat(
             L"Microsoft YaHei UI", nullptr, DWRITE_FONT_WEIGHT_NORMAL,
             DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_STRETCH_NORMAL,
-            11.5f, L"zh-cn", chrome_fmt_small_.Put());
+            13.0f, L"zh-cn", chrome_fmt_small_.Put());
         if (chrome_fmt_small_) {
             chrome_fmt_small_->SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
             chrome_fmt_small_->SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP);
@@ -534,7 +523,7 @@ bool MainWindow::EnsureChromeResources() {
         return false;
     }
     chrome_rt_->SetAntialiasMode(D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
-    chrome_rt_->SetTextAntialiasMode(D2D1_TEXT_ANTIALIAS_MODE_CLEARTYPE);
+    chrome_rt_->SetTextAntialiasMode(D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE);
     return true;
 }
 
@@ -544,246 +533,194 @@ void MainWindow::ReleaseChromeResources() {
 
 void MainWindow::DrawVectorIcon(const ChromeButton& btn, ID2D1Brush* brush) {
     if (!chrome_rt_ || !brush) return;
-    float cx = (btn.rect.left + btn.rect.right) * 0.5f;
-    float cy = (btn.rect.top + btn.rect.bottom) * 0.5f;
-    ID2D1StrokeStyle* ss = stroke_round_.Get();
-
+    // Glyph coordinates are relative to the optical centre in DIPs.
+    const float x = btn.label.empty() ? (btn.rect.left + btn.rect.right)*.5f : btn.rect.left+17;
+    const float y = (btn.rect.top + btn.rect.bottom)*.5f;
+    auto point = [=](float a, float b) { return D2D1::Point2F(x+a,y+b); };
+    auto line = [&](float a, float b, float c, float d, float w = 1.55f) {
+        chrome_rt_->DrawLine(point(a,b), point(c,d), brush, w, stroke_round_.Get());
+    };
+    auto ring = [&](float a, float b, float radius) {
+        chrome_rt_->DrawEllipse(D2D1::Ellipse(point(a,b),radius,radius),brush,1.5f);
+    };
+    auto dot = [&](float a, float b, float radius) {
+        chrome_rt_->FillEllipse(D2D1::Ellipse(point(a,b),radius,radius),brush);
+    };
+    if (IsRemove(btn.id)) {
+        line(-3,-3,3,3); line(3,-3,-3,3);
+        return;
+    }
     switch (btn.id) {
-        case ChromeBtnId::Hide: {
-            // Crisp minimalist '×' cross
-            float r = 4.6f;
-            chrome_rt_->DrawLine(D2D1::Point2F(cx - r, cy - r), D2D1::Point2F(cx + r, cy + r), brush, 1.55f, ss);
-            chrome_rt_->DrawLine(D2D1::Point2F(cx + r, cy - r), D2D1::Point2F(cx - r, cy + r), brush, 1.55f, ss);
+        case Id::Hide:
+            line(-6,-2,0,3,1.8f); line(0,3,6,-2,1.8f);
             break;
-        }
-        case ChromeBtnId::ClearImage: {
-            float r = 3.5f;
-            chrome_rt_->DrawLine(D2D1::Point2F(cx - r, cy - r), D2D1::Point2F(cx + r, cy + r), brush, 1.4f, ss);
-            chrome_rt_->DrawLine(D2D1::Point2F(cx + r, cy - r), D2D1::Point2F(cx - r, cy + r), brush, 1.4f, ss);
-            break;
-        }
-        case ChromeBtnId::NewChat: {
-            // Rounded square with crisp '+' inside
-            D2D1_ROUNDED_RECT box = D2D1::RoundedRect(
-                D2D1::RectF(cx - 6.5f, cy - 6.5f, cx + 6.5f, cy + 6.5f), 3.0f, 3.0f);
-            chrome_rt_->DrawRoundedRectangle(box, brush, 1.4f);
-            chrome_rt_->DrawLine(D2D1::Point2F(cx - 3.0f, cy), D2D1::Point2F(cx + 3.0f, cy), brush, 1.4f, ss);
-            chrome_rt_->DrawLine(D2D1::Point2F(cx, cy - 3.0f), D2D1::Point2F(cx, cy + 3.0f), brush, 1.4f, ss);
-            break;
-        }
-        case ChromeBtnId::History: {
-            // Quiet clock / history icon
-            chrome_rt_->DrawEllipse(D2D1::Ellipse(D2D1::Point2F(cx, cy), 6.2f, 6.2f), brush, 1.35f);
-            chrome_rt_->DrawLine(D2D1::Point2F(cx, cy - 3.2f), D2D1::Point2F(cx, cy + 0.2f), brush, 1.35f, ss);
-            chrome_rt_->DrawLine(D2D1::Point2F(cx, cy + 0.2f), D2D1::Point2F(cx + 2.6f, cy + 1.8f), brush, 1.35f, ss);
-            break;
-        }
-        case ChromeBtnId::Settings: {
-            // Minimalist gear icon (center ring + 6 short radial teeth)
-            chrome_rt_->DrawEllipse(D2D1::Ellipse(D2D1::Point2F(cx, cy), 2.3f, 2.3f), brush, 1.35f);
-            chrome_rt_->DrawEllipse(D2D1::Ellipse(D2D1::Point2F(cx, cy), 5.0f, 5.0f), brush, 1.35f);
-            constexpr float kPi = 3.14159265f;
-            for (int k = 0; k < 6; ++k) {
-                float a = static_cast<float>(k) * (kPi / 3.0f);
-                float ca = std::cos(a);
-                float sa = std::sin(a);
-                chrome_rt_->DrawLine(
-                    D2D1::Point2F(cx + ca * 5.0f, cy + sa * 5.0f),
-                    D2D1::Point2F(cx + ca * 6.8f, cy + sa * 6.8f),
-                    brush, 1.5f, ss);
-            }
-            break;
-        }
-        case ChromeBtnId::CaptureToggle: {
-            // Clean camera / full-screen viewfinder icon
-            D2D1_ROUNDED_RECT body = D2D1::RoundedRect(
-                D2D1::RectF(cx - 7.0f, cy - 4.5f, cx + 7.0f, cy + 5.5f), 2.5f, 2.5f);
-            chrome_rt_->DrawRoundedRectangle(body, brush, 1.45f);
-            // Top camera viewfinder hump
-            chrome_rt_->DrawLine(D2D1::Point2F(cx - 3.0f, cy - 4.5f), D2D1::Point2F(cx - 1.8f, cy - 6.6f), brush, 1.35f, ss);
-            chrome_rt_->DrawLine(D2D1::Point2F(cx - 1.8f, cy - 6.6f), D2D1::Point2F(cx + 1.8f, cy - 6.6f), brush, 1.35f, ss);
-            chrome_rt_->DrawLine(D2D1::Point2F(cx + 1.8f, cy - 6.6f), D2D1::Point2F(cx + 3.0f, cy - 4.5f), brush, 1.35f, ss);
-            // Lens circle
-            chrome_rt_->DrawEllipse(D2D1::Ellipse(D2D1::Point2F(cx, cy + 0.6f), 2.6f, 2.6f), brush, 1.35f);
-            break;
-        }
-        case ChromeBtnId::ThinkToggle: {
-            // Clean lightbulb (deep thinking) icon
-            chrome_rt_->DrawEllipse(D2D1::Ellipse(D2D1::Point2F(cx, cy - 1.6f), 4.6f, 4.6f), brush, 1.45f);
-            chrome_rt_->DrawLine(D2D1::Point2F(cx - 2.3f, cy + 4.4f), D2D1::Point2F(cx + 2.3f, cy + 4.4f), brush, 1.45f, ss);
-            chrome_rt_->DrawLine(D2D1::Point2F(cx - 1.6f, cy + 6.6f), D2D1::Point2F(cx + 1.6f, cy + 6.6f), brush, 1.45f, ss);
-            break;
-        }
-        case ChromeBtnId::SearchToggle: {
-            // Clean globe (web search) icon
-            chrome_rt_->DrawEllipse(D2D1::Ellipse(D2D1::Point2F(cx, cy), 6.5f, 6.5f), brush, 1.4f);
-            chrome_rt_->DrawEllipse(D2D1::Ellipse(D2D1::Point2F(cx, cy), 3.0f, 6.5f), brush, 1.25f);
-            chrome_rt_->DrawLine(D2D1::Point2F(cx - 6.2f, cy), D2D1::Point2F(cx + 6.2f, cy), brush, 1.25f, ss);
-            break;
-        }
-        case ChromeBtnId::Send: {
-            if (stream_running_) {
-                // Crisp rounded stop square
-                D2D1_ROUNDED_RECT sq = D2D1::RoundedRect(
-                    D2D1::RectF(cx - 4.2f, cy - 4.2f, cx + 4.2f, cy + 4.2f), 1.8f, 1.8f);
-                chrome_rt_->FillRoundedRectangle(sq, brush);
-            } else if (capture_state_.IsSendWaiting()) {
-                // Three dots while waiting for async capture encoding
-                chrome_rt_->FillEllipse(D2D1::Ellipse(D2D1::Point2F(cx - 4.5f, cy), 1.4f, 1.4f), brush);
-                chrome_rt_->FillEllipse(D2D1::Ellipse(D2D1::Point2F(cx, cy), 1.4f, 1.4f), brush);
-                chrome_rt_->FillEllipse(D2D1::Ellipse(D2D1::Point2F(cx + 4.5f, cy), 1.4f, 1.4f), brush);
+        case Id::History:
+            if (btn.active) {
+                line(-6,0,6,0); line(-6,0,-1,-5); line(-6,0,-1,5);
             } else {
-                // Crisp upward send arrow (↑)
-                chrome_rt_->DrawLine(D2D1::Point2F(cx, cy + 5.0f), D2D1::Point2F(cx, cy - 4.8f), brush, 1.8f, ss);
-                chrome_rt_->DrawLine(D2D1::Point2F(cx - 4.2f, cy - 0.6f), D2D1::Point2F(cx, cy - 5.0f), brush, 1.8f, ss);
-                chrome_rt_->DrawLine(D2D1::Point2F(cx + 4.2f, cy - 0.6f), D2D1::Point2F(cx, cy - 5.0f), brush, 1.8f, ss);
+                ring(0,0,6);
+                line(0,-3,0,0); line(0,0,2.5f,1.5f);
             }
             break;
-        }
-        case ChromeBtnId::DeleteConv: {
-            // Subtle trash-can icon
-            chrome_rt_->DrawLine(D2D1::Point2F(cx - 5.5f, cy - 3.5f), D2D1::Point2F(cx + 5.5f, cy - 3.5f), brush, 1.3f, ss);
-            chrome_rt_->DrawLine(D2D1::Point2F(cx - 2.0f, cy - 5.5f), D2D1::Point2F(cx + 2.0f, cy - 5.5f), brush, 1.3f, ss);
-            D2D1_ROUNDED_RECT can = D2D1::RoundedRect(
-                D2D1::RectF(cx - 4.2f, cy - 3.2f, cx + 4.2f, cy + 5.5f), 1.5f, 1.5f);
-            chrome_rt_->DrawRoundedRectangle(can, brush, 1.3f);
+        case Id::Settings:
+            line(-7,-4,-5,-4); ring(-2.5f,-4,2.25f); line(0,-4,7,-4);
+            line(-7,4,0,4); ring(2.5f,4,2.25f); line(5,4,7,4);
             break;
-        }
-        default:
+        case Id::NewChat:
+            line(-6,6,-5,2); line(-5,2,3,-6); line(3,-6,6,-3);
+            line(6,-3,-2,5); line(-2,5,-6,6); line(1,-4,4,-1);
+            line(2,6,7,6);
             break;
+        case Id::CaptureToggle:
+            for (float u : {-1.f,1.f}) for (float v : {-1.f,1.f}) {
+                line(7*u,2.5f*v,7*u,6*v); line(7*u,6*v,3.5f*u,6*v);
+            }
+            dot(0,0,2.6f);
+            break;
+        case Id::ThinkToggle:
+            line(-1,-6,1,-1); line(1,-1,5,1); line(5,1,1,3); line(1,3,-1,7);
+            line(-1,7,-3,3); line(-3,3,-7,1); line(-7,1,-3,-1); line(-3,-1,-1,-6);
+            line(4,-5,8,-5); line(6,-7,6,-3);
+            break;
+        case Id::SearchToggle:
+            ring(0,0,6);
+            chrome_rt_->DrawEllipse(D2D1::Ellipse(point(0,0),2.6f,6),brush,1.3f);
+            line(-6,0,6,0,1.3f);
+            break;
+        case Id::Send:
+            if (stream_running_) {
+                chrome_rt_->FillRoundedRectangle(D2D1::RoundedRect({x-5,y-5,x+5,y+5},1.5f,1.5f),brush);
+            } else if (capture_state_.IsSendWaiting()) {
+                line(-4,-4,4,4,2); line(-4,4,4,-4,2);
+            } else {
+                line(0,5,0,-5,1.8f);
+                line(-4,-1,0,-5,1.8f); line(0,-5,4,-1,1.8f);
+            }
+            break;
+        default: break;
     }
 }
 
 void MainWindow::PaintChrome(HDC dc, const RECT& rc) {
-    if (!EnsureChromeResources()) return;
+    auto paint_background = [&] { FillRect(dc, &rc, bg_brush_); };
+    if (!EnsureChromeResources()) {
+        paint_background();
+        return;
+    }
 
     UINT dpi = platform::GetWindowDpiSafe(hwnd_);
     float scale = static_cast<float>(dpi) / 96.0f;
     chrome_rt_->SetDpi(96.0f * scale, 96.0f * scale);
     if (FAILED(chrome_rt_->BindDC(dc, &rc))) {
         ReleaseChromeResources();
+        paint_background();
         return;
     }
 
     float W = static_cast<float>(rc.right - rc.left) / scale;
-    float H = static_cast<float>(rc.bottom - rc.top) / scale;
 
-    platform::ComPtr<ID2D1SolidColorBrush> b_rail, b_sidebar, b_input, b_border, b_border_focus;
-    platform::ComPtr<ID2D1SolidColorBrush> b_hover, b_active_pill, b_text, b_secondary;
-    platform::ComPtr<ID2D1SolidColorBrush> b_icon_muted, b_icon_normal, b_accent, b_accent_hover, b_danger, b_white;
-
-    chrome_rt_->CreateSolidColorBrush(ToD2DColor(palette_.bg_rail), b_rail.Put());
-    chrome_rt_->CreateSolidColorBrush(ToD2DColor(palette_.bg_sidebar), b_sidebar.Put());
-    chrome_rt_->CreateSolidColorBrush(ToD2DColor(palette_.bg_input), b_input.Put());
-    chrome_rt_->CreateSolidColorBrush(ToD2DColor(palette_.border), b_border.Put());
-    chrome_rt_->CreateSolidColorBrush(ToD2DColor(palette_.border_focus), b_border_focus.Put());
-    chrome_rt_->CreateSolidColorBrush(ToD2DColor(palette_.bg_hover), b_hover.Put());
-    chrome_rt_->CreateSolidColorBrush(ToD2DColor(palette_.bg_active_pill), b_active_pill.Put());
-    chrome_rt_->CreateSolidColorBrush(ToD2DColor(palette_.text_primary), b_text.Put());
-    chrome_rt_->CreateSolidColorBrush(ToD2DColor(palette_.text_secondary), b_secondary.Put());
-    chrome_rt_->CreateSolidColorBrush(ToD2DColor(palette_.icon_muted), b_icon_muted.Put());
-    chrome_rt_->CreateSolidColorBrush(ToD2DColor(palette_.icon_normal), b_icon_normal.Put());
-    chrome_rt_->CreateSolidColorBrush(ToD2DColor(palette_.accent), b_accent.Put());
-    chrome_rt_->CreateSolidColorBrush(ToD2DColor(palette_.accent_hover), b_accent_hover.Put());
-    chrome_rt_->CreateSolidColorBrush(ToD2DColor(palette_.danger), b_danger.Put());
-    chrome_rt_->CreateSolidColorBrush(D2D1::ColorF(1.0f, 1.0f, 1.0f, 1.0f), b_white.Put());
-
+    platform::ComPtr<ID2D1SolidColorBrush> brush;
+    if (FAILED(chrome_rt_->CreateSolidColorBrush(ToD2DColor(palette_.text_primary), brush.Put()))) {
+        paint_background();
+        return;
+    }
+    auto ink = [&](uint32_t rgb) {
+        brush->SetColor(ToD2DColor(rgb));
+        return brush.Get();
+    };
+    auto label = [&](std::wstring_view s, D2D1_RECT_F r, uint32_t color) {
+        auto fmt = chrome_fmt_small_.Get();
+        if (fmt && !s.empty() && r.right > r.left)
+            chrome_rt_->DrawText(s.data(), static_cast<UINT32>(s.size()), fmt, r, ink(color),
+                                 D2D1_DRAW_TEXT_OPTIONS_CLIP);
+    };
+    auto fill = [&](D2D1_RECT_F r, float corner, uint32_t rgb) {
+        chrome_rt_->FillRoundedRectangle(D2D1::RoundedRect(r,corner,corner), ink(rgb));
+    };
+    const auto& p = palette_;
+    const uint32_t on_accent = p.bg_window;
     chrome_rt_->BeginDraw();
-    chrome_rt_->Clear(ToD2DColor(palette_.bg_window));
+    chrome_rt_->Clear(ToD2DColor(p.bg_window));
 
-    // 1. Quiet left rail background
-    chrome_rt_->FillRectangle(D2D1::RectF(0.0f, 0.0f, rail_w_dip_, H), b_rail.Get());
-    chrome_rt_->DrawLine(D2D1::Point2F(rail_w_dip_, 0.0f), D2D1::Point2F(rail_w_dip_, H), b_border.Get(), 0.75f);
-
-    // 2. Optional collapsible history sidebar background & rounded search box
-    if (sidebar_open_ && sidebar_w_dip_ > 0.0f) {
-        chrome_rt_->FillRectangle(D2D1::RectF(rail_w_dip_, 0.0f, rail_w_dip_ + sidebar_w_dip_, H), b_sidebar.Get());
-        chrome_rt_->DrawLine(D2D1::Point2F(rail_w_dip_ + sidebar_w_dip_, 0.0f),
-                             D2D1::Point2F(rail_w_dip_ + sidebar_w_dip_, H), b_border.Get(), 0.75f);
-        D2D1_ROUNDED_RECT srr = D2D1::RoundedRect(sidebar_search_rect_, 8.0f, 8.0f);
-        chrome_rt_->FillRoundedRectangle(srr, b_input.Get());
-        chrome_rt_->DrawRoundedRectangle(srr, b_border.Get(), 1.0f);
-    }
-
-    // 3. Minimalist top header wordmark (after left rail)
-    if (chrome_fmt_title_) {
-        float tx = rail_w_dip_ + 12.0f;
-        chrome_rt_->DrawText(L"FlashAsk", 8, chrome_fmt_title_.Get(),
-                             D2D1::RectF(tx, 0.0f, tx + 110.0f, top_h_dip_), b_secondary.Get());
-    }
-
-    // 4. Unified rounded composer card at bottom
-    D2D1_ROUNDED_RECT comp_rr = D2D1::RoundedRect(composer_rect_, 14.0f, 14.0f);
-    chrome_rt_->FillRoundedRectangle(comp_rr, b_input.Get());
-    chrome_rt_->DrawRoundedRectangle(comp_rr,
-                                     input_focused_ ? b_border_focus.Get() : b_border.Get(),
-                                     input_focused_ ? 1.25f : 1.0f);
-
-    // 5. Optional compact screenshot attachment chip inside composer card
-    if (capture_state_.HasAnyAttachment() && attach_rect_.right > attach_rect_.left) {
-        D2D1_ROUNDED_RECT arr = D2D1::RoundedRect(attach_rect_, 8.0f, 8.0f);
-        chrome_rt_->FillRoundedRectangle(arr, b_hover.Get());
-        if (chrome_fmt_small_ && !attach_status_text_.empty()) {
-            float text_x = attach_rect_.left + (thumb_bitmap_ ? 54.0f : 10.0f);
-            chrome_rt_->DrawText(attach_status_text_.c_str(),
-                                 static_cast<UINT32>(attach_status_text_.size()),
-                                 chrome_fmt_small_.Get(),
-                                 D2D1::RectF(text_x, attach_rect_.top, attach_rect_.right - 30.0f, attach_rect_.bottom),
-                                 b_secondary.Get());
+    if (sidebar_open_) {
+        fill(sidebar_search_rect_, 10, p.bg_input);
+        if (history_items_.empty())
+            label(L"没有匹配的对话", {22,59,W-18,97}, p.text_secondary);
+    } else {
+        if (!compact_) fill(composer_rect_, 14, p.bg_input);
+        for (size_t i=0; i<attachment_slots_.size(); ++i) {
+            auto r = attachment_slots_[i];
+            fill(r, 8, p.bg_surface);
+            bool screen = i == 0 && capture_state_.HasAutoCapture();
+            bool preview = screen && thumb_bitmap_ && r.right-r.left >= 110;
+            std::wstring text = screen ? (capture_state_.IsEncoding() ? L"处理中" : L"屏幕") :
+                L"图 " + std::to_wstring(i + 1);
+            if (screen && attachment_slots_.size() == 1)
+                text = capture_state_.IsEncoding() ? L"正在准备截图" : L"当前屏幕";
+            label(text, {r.left+(preview ? 56.f : 8.f),r.top,r.right-24,r.bottom},p.text_primary);
+        }
+        bool waiting = capture_state_.IsSendWaiting();
+        if (!notice_.empty()) {
+            label(notice_, footer_status_rect_, p.danger);
+        } else if (waiting || stream_running_) {
+            label(waiting ? L"等待截图" : L"正在回答", footer_status_rect_, p.text_secondary);
         }
     }
-
-    // 6. All vector icon buttons
-    for (const auto& btn : buttons_) {
-        if (!btn.visible) continue;
-        bool is_hover = (btn.id == hovered_btn_);
-        bool is_press = (btn.id == pressed_btn_);
-
-        if (btn.id == ChromeBtnId::Send) {
-            float r = (btn.rect.right - btn.rect.left) * 0.5f;
-            float cx = (btn.rect.left + btn.rect.right) * 0.5f;
-            float cy = (btn.rect.top + btn.rect.bottom) * 0.5f;
-            ID2D1Brush* bg = stream_running_
-                ? b_danger.Get()
-                : ((is_hover || is_press) ? b_accent_hover.Get() : b_accent.Get());
-            chrome_rt_->FillEllipse(D2D1::Ellipse(D2D1::Point2F(cx, cy), r, r), bg);
-            DrawVectorIcon(btn, b_white.Get());
-        } else {
-            D2D1_ROUNDED_RECT rr = D2D1::RoundedRect(btn.rect, 8.0f, 8.0f);
-            if (btn.active && !btn.subtle) {
-                chrome_rt_->FillRoundedRectangle(rr, b_active_pill.Get());
-            } else if (is_hover || is_press || (btn.active && btn.subtle)) {
-                chrome_rt_->FillRoundedRectangle(rr, b_hover.Get());
-            }
-
-            ID2D1Brush* fg = nullptr;
-            if (btn.active && !btn.subtle) {
-                fg = b_accent.Get();
-            } else if (btn.subtle) {
-                fg = (is_hover || btn.active) ? b_text.Get() : b_icon_muted.Get();
-            } else {
-                fg = is_hover ? b_text.Get() : b_icon_normal.Get();
-            }
-            DrawVectorIcon(btn, fg);
+    for (const auto& b : buttons_) {
+        bool hover = b.id == hovered_btn_ || b.id == pressed_btn_;
+        if (b.id == Id::Send) {
+            bool enabled = stream_running_ || capture_state_.HasAnyAttachment() || GetWindowTextLengthW(hwnd_input_);
+            uint32_t color = stream_running_ ? p.text_primary :
+                !enabled ? p.bg_hover : hover ? p.accent_hover : p.accent;
+            fill(b.rect, 12, color);
+            DrawVectorIcon(b, ink(!enabled ? p.icon_normal : on_accent));
+            continue;
         }
+        const bool toggle = b.id == Id::CaptureToggle || b.id == Id::ThinkToggle || b.id == Id::SearchToggle;
+        if (toggle && b.active) {
+            fill({b.rect.left, b.rect.top + 2, b.rect.right, b.rect.bottom - 2}, 6, p.bg_active_pill);
+        } else if (!toggle && (b.active || hover)) {
+            fill(b.rect, 16, b.active ? p.bg_active_pill : p.bg_hover);
+        }
+        uint32_t color = b.active ? p.accent : hover ? p.text_primary : p.icon_normal;
+        if (IsRemove(b.id) && hover) color = p.danger;
+        if (b.id == Id::Settings && !key_configured_) color = p.accent;
+        DrawVectorIcon(b, ink(color));
+        auto r = b.rect;
+        r.left += 31;
+        label(b.label, r, color);
     }
-
-    // 7. Subtle 1px outer frame border for crisp definition on any wallpaper
-    D2D1_ROUNDED_RECT frame_rr = D2D1::RoundedRect(
-        D2D1::RectF(0.5f, 0.5f, W - 0.5f, H - 0.5f),
-        dwm_rounded_ ? 8.0f : 14.0f,
-        dwm_rounded_ ? 8.0f : 14.0f);
-    chrome_rt_->DrawRoundedRectangle(frame_rr, b_border.Get(), 1.0f);
-
     HRESULT hr = chrome_rt_->EndDraw();
-    if (hr == static_cast<HRESULT>(D2DERR_RECREATE_TARGET)) {
+    if (FAILED(hr)) {
         ReleaseChromeResources();
+        paint_background();
+        return;
+    }
+    if (thumb_bitmap_ && !attachment_slots_.empty() &&
+        capture_state_.HasAutoCapture() && attachment_slots_[0].right-attachment_slots_[0].left >= 110) {
+        BITMAP bm{};
+        platform::UniqueMemDC src(CreateCompatibleDC(dc));
+        if (src && GetObjectW(thumb_bitmap_, sizeof(bm), &bm)) {
+            auto old = SelectObject(src.Get(), thumb_bitmap_);
+            const auto& r = attachment_slots_[0];
+            float ratio = std::min(44*scale/bm.bmWidth, 24*scale/bm.bmHeight);
+            int w = std::max(1, static_cast<int>(bm.bmWidth*ratio));
+            int h = std::max(1, static_cast<int>(bm.bmHeight*ratio));
+            int saved = SaveDC(dc);
+            if (saved) {
+                SetStretchBltMode(dc, HALFTONE);
+                SetBrushOrgEx(dc, 0, 0, nullptr);
+            }
+            StretchBlt(dc, static_cast<int>((r.left+28)*scale)-w/2, static_cast<int>((r.top+17)*scale)-h/2,
+                       w,h,src.Get(),0,0,bm.bmWidth,bm.bmHeight,SRCCOPY);
+            if (saved) RestoreDC(dc, saved);
+            SelectObject(src.Get(),old);
+        }
     }
 }
 
 ChromeBtnId MainWindow::HitTestButton(float dip_x, float dip_y) const {
     for (const auto& b : buttons_) {
-        if (!b.visible) continue;
         if (dip_x >= b.rect.left && dip_x <= b.rect.right &&
             dip_y >= b.rect.top && dip_y <= b.rect.bottom) {
             return b.id;
@@ -794,10 +731,10 @@ ChromeBtnId MainWindow::HitTestButton(float dip_x, float dip_y) const {
 
 void MainWindow::UpdateHoverTooltip(ChromeBtnId hovered) {
     if (!hwnd_tooltip_) return;
-    std::wstring tip;
+    hover_text_.clear();
     for (const auto& b : buttons_) {
-        if (b.id == hovered && b.visible) {
-            tip = b.tooltip;
+        if (b.id == hovered) {
+            hover_text_ = b.tooltip;
             break;
         }
     }
@@ -805,19 +742,22 @@ void MainWindow::UpdateHoverTooltip(ChromeBtnId hovered) {
     ti.cbSize = sizeof(ti);
     ti.hwnd = hwnd_;
     ti.uId = 1;
-    ti.lpszText = const_cast<wchar_t*>(tip.c_str());
+    ti.lpszText = hover_text_.data();
     SendMessageW(hwnd_tooltip_, TTM_UPDATETIPTEXTW, 0, reinterpret_cast<LPARAM>(&ti));
 }
 
 void MainWindow::HandleButtonClick(ChromeBtnId id) {
+    if (IsRemove(id)) {
+        RemoveAttachment(static_cast<int>(id)-static_cast<int>(Id::Remove1));
+        return;
+    }
+    if (id != Id::Send && id != Id::Hide) capture_state_.CancelSend();
     switch (id) {
         case ChromeBtnId::NewChat:
             StartNewConversation();
             break;
         case ChromeBtnId::History:
-            sidebar_open_ = !sidebar_open_;
-            if (sidebar_open_) RefreshHistoryList();
-            LayoutControls();
+            SetHistoryOpen(!sidebar_open_);
             break;
         case ChromeBtnId::Settings:
             OpenSettings();
@@ -838,21 +778,26 @@ void MainWindow::HandleButtonClick(ChromeBtnId id) {
         case ChromeBtnId::CaptureToggle:
             settings_.auto_capture_enabled = !settings_.auto_capture_enabled;
             db_.SaveSettings(settings_);
-            UpdateButtonStates();
-            if (!settings_.auto_capture_enabled) {
-                ClearPendingImage();
+            if (!settings_.auto_capture_enabled && capture_state_.HasAutoCapture()) {
+                capture_state_.CancelAutoCapture();
+                SetThumbnailBitmap(nullptr);
+                // Removing the last automatic attachment must not resize the panel or chat.
+                hold_attachment_space_ = !capture_state_.HasAnyAttachment();
+                notice_.clear();
+                UpdateAttachmentBar();
             } else {
-                CaptureCurrentScreenWithBriefHide();
+                if (!settings_.auto_capture_enabled && notice_ == L"截图失败") notice_.clear();
+                UpdateButtonStates();
             }
+            UpdateHoverTooltip(hovered_btn_);
             break;
-        case ChromeBtnId::Send:
-            SendCurrentInput();
-            break;
-        case ChromeBtnId::ClearImage:
-            ClearPendingImage();
-            break;
-        case ChromeBtnId::DeleteConv:
-            DeleteSelectedConversation();
+        case Id::Send:
+            if (stream_running_) StopStreaming();
+            else if (capture_state_.IsSendWaiting()) {
+                capture_state_.CancelSend();
+                UpdateButtonStates();
+            } else SendCurrentInput();
+            if (visible_) SetFocus(hwnd_input_);
             break;
         default:
             break;
@@ -863,8 +808,35 @@ void MainWindow::HandleButtonClick(ChromeBtnId id) {
 // Auto-Capture on Wake & Async Encoding
 // ---------------------------------------------------------------------------
 
+void MainWindow::CaptureFailed() {
+    capture_state_.CancelAutoCapture();
+    SetThumbnailBitmap(nullptr);
+    notice_ = L"截图失败";
+    UpdateAttachmentBar();
+}
+
+void MainWindow::RemoveAttachment(size_t slot) {
+    if (slot == 0 && capture_state_.HasAutoCapture()) {
+        capture_state_.CancelAutoCapture();
+        SetThumbnailBitmap(nullptr);
+    } else {
+        capture_state_.RemoveReadyImage(slot - (capture_state_.IsEncoding() ? 1 : 0));
+    }
+    notice_.clear();
+    UpdateAttachmentBar();
+    SetFocus(hwnd_input_);
+}
+
 void MainWindow::BeginAsyncEncodeCapture(capture::RawScreenBitmap raw) {
-    if (!raw) return;
+    if (!raw) { CaptureFailed(); return; }
+    notice_.clear();
+    uint64_t gen = capture_state_.BeginAsyncCapture(raw.width, raw.height);
+    if (!gen) {
+        notice_ = L"图片已满";
+        SetThumbnailBitmap(nullptr);
+        UpdateAttachmentBar();
+        return;
+    }
 
     UINT dpi = platform::GetWindowDpiSafe(hwnd_);
     int tw = MulDiv(44, static_cast<int>(dpi), 96);
@@ -872,34 +844,58 @@ void MainWindow::BeginAsyncEncodeCapture(capture::RawScreenBitmap raw) {
     HBITMAP thumb = capture::ScreenCapture::CreateThumbnailBitmap(raw.hbm, raw.width, raw.height, tw, th);
     SetThumbnailBitmap(thumb);
 
-    uint64_t gen = capture_state_.BeginAsyncCapture(raw.width, raw.height);
     UpdateAttachmentBar();
-    UpdateButtonStates();
 
     auto bridge = capture_bridge_;
-    std::thread([bridge, gen, raw_bmp = std::move(raw)]() mutable {
+    {
+        std::lock_guard lock(bridge->mutex);
+        bridge->queued = std::move(raw);
+        bridge->queued_gen = gen;
+        if (bridge->worker_running) return;
+        bridge->worker_running = true;
+    }
+    try {
+        std::thread(EncodeScreens, bridge).detach();
+    } catch (const std::system_error&) {
+        {
+            std::lock_guard lock(bridge->mutex);
+            bridge->queued.Reset();
+            bridge->worker_running = false;
+        }
+        CaptureFailed();
+    }
+}
+
+void MainWindow::EncodeScreens(std::shared_ptr<AsyncCaptureBridge> bridge) {
+    for (;;) {
+        capture::RawScreenBitmap frame;
+        uint64_t gen;
+        {
+            std::lock_guard lock(bridge->mutex);
+            if (!bridge->queued || !bridge->alive.load()) {
+                bridge->worker_running = false;
+                return;
+            }
+            frame = std::move(bridge->queued);
+            gen = bridge->queued_gen;
+        }
         std::optional<ImageAttachment> encoded;
         try {
-            encoded = capture::ScreenCapture::EncodeHBitmap(raw_bmp.hbm);
-        } catch (const std::exception& ex) {
-            platform::LogDiagnostic("capture_encode", ex.what());
+            encoded = capture::ScreenCapture::EncodeHBitmap(frame.hbm);
         } catch (...) {
-            platform::LogDiagnostic("capture_encode", "unknown exception");
+            platform::LogDiagnostic("capture_encode", "encoding failed");
         }
-        raw_bmp.Reset();
-        if (!bridge->alive.load(std::memory_order_acquire)) return;
+        frame.Reset();
         {
-            std::lock_guard<std::mutex> lock(bridge->mutex);
-            if (gen >= bridge->completed_gen) {
-                bridge->completed_gen = gen;
-                bridge->completed_image = std::move(encoded);
-                bridge->has_result = true;
-            }
+            std::lock_guard lock(bridge->mutex);
+            if (bridge->queued || !bridge->alive.load()) continue;
+            bridge->completed_gen = gen;
+            bridge->completed_image = std::move(encoded);
+            bridge->has_result = true;
         }
-        if (bridge->alive.load(std::memory_order_acquire) && bridge->hwnd) {
+        if (bridge->alive.load() && bridge->hwnd)
             PostMessageW(bridge->hwnd, kMsgCaptureEncoded, 0, 0);
-        }
-    }).detach();
+    }
 }
 
 void MainWindow::HandleAsyncCaptureCompleted() {
@@ -916,50 +912,13 @@ void MainWindow::HandleAsyncCaptureCompleted() {
             has_res = true;
         }
     }
-    if (!has_res) return;
-
+    if (!has_res || gen != capture_state_.Generation() || !capture_state_.IsEncoding()) return;
+    if (!encoded || encoded->base64_data.empty()) { CaptureFailed(); return; }
     bool should_send_now = capture_state_.CompleteAsyncCapture(gen, std::move(encoded));
-    if (!capture_state_.HasAnyAttachment()) {
-        SetThumbnailBitmap(nullptr);
-    }
     UpdateAttachmentBar();
-    UpdateButtonStates();
 
     if (should_send_now) {
         SendCurrentInput();
-    }
-}
-
-void MainWindow::CaptureCurrentScreenWithBriefHide() {
-    // Use WDA_EXCLUDEFROMCAPTURE (Win10 2004+ / Win11) to capture the screen behind FlashAsk
-    // without hiding, flashing, or losing focus on the window.
-    constexpr DWORD kWdaNone = 0x00000000;
-    constexpr DWORD kWdaExcludeFromCapture = 0x00000011;
-
-    capture::RawScreenBitmap raw;
-    if (visible_ && SetWindowDisplayAffinity(hwnd_, kWdaExcludeFromCapture)) {
-        DwmFlush();
-        DwmFlush();
-        raw = capture::ScreenCapture::CaptureRawFullScreen();
-        SetWindowDisplayAffinity(hwnd_, kWdaNone);
-    } else {
-        // Fallback for legacy Windows 10 builds (< 2004)
-        bool was_visible = visible_;
-        if (was_visible) {
-            ShowWindow(hwnd_, SW_HIDE);
-            UpdateWindow(hwnd_);
-            Sleep(45);
-        }
-        raw = capture::ScreenCapture::CaptureRawFullScreen();
-        if (was_visible) {
-            ShowWindow(hwnd_, SW_SHOW);
-            SetForegroundWindow(hwnd_);
-            SetFocus(hwnd_input_);
-        }
-    }
-
-    if (raw) {
-        BeginAsyncEncodeCapture(std::move(raw));
     }
 }
 
@@ -969,6 +928,15 @@ void MainWindow::ToggleVisibility() {
     } else {
         ShowAndFocus();
     }
+}
+
+void MainWindow::SelectWakeGreeting() {
+    static std::minstd_rand rng{static_cast<unsigned int>(GetTickCount64()) ^ GetCurrentProcessId()};
+    const bool has_previous = greeting_index_ < kGreetings.size();
+    std::uniform_int_distribution<size_t> choose(0, kGreetings.size() - (has_previous ? 2 : 1));
+    size_t index = choose(rng);
+    if (has_previous && index >= greeting_index_) ++index;
+    greeting_index_ = index;
 }
 
 void MainWindow::ShowAndFocus() {
@@ -994,12 +962,24 @@ void MainWindow::ShowAndFocus() {
     } cloak_guard{hwnd_, false};
 
     if (waking_from_hidden) {
+        SelectWakeGreeting();
+        hold_attachment_space_ = false;
+        if (sidebar_open_) {
+            sidebar_open_ = false;
+            KillTimer(hwnd_, kTimerSearch);
+        }
         focus_.CapturePreviousForeground(hwnd_);
 
+        const HMONITOR monitor = platform::ActiveMonitor();
         if (settings_.auto_capture_enabled) {
-            pre_show_capture = capture::ScreenCapture::CaptureRawFullScreen();
+            pre_show_capture = capture::ScreenCapture::CaptureRawFullScreen(monitor);
         }
-        platform::CenterWindowOnActiveMonitor(hwnd_, settings_.window_width, settings_.window_height);
+        compact_ = messages_.empty() && !sidebar_open_;
+        int height = compact_ ? compact_height_ + ((pre_show_capture || capture_state_.HasAnyAttachment()) ? 42 : 0)
+                              : settings_.window_height;
+        placing_wake_window_ = true;
+        platform::PlaceWakeWindow(hwnd_, monitor, settings_.window_width, height);
+        placing_wake_window_ = false;
 
         BOOL cloak = TRUE;
         if (SUCCEEDED(DwmSetWindowAttribute(hwnd_, 13 /* DWMWA_CLOAK */, &cloak, sizeof(cloak)))) {
@@ -1008,17 +988,16 @@ void MainWindow::ShowAndFocus() {
     }
 
     visible_ = true;
-    focus_.BringToFront(hwnd_);
-
-    if (pre_show_capture) {
+    if (waking_from_hidden && settings_.auto_capture_enabled) {
         BeginAsyncEncodeCapture(std::move(pre_show_capture));
     } else {
         LayoutControls();
     }
 
+    focus_.BringToFront(hwnd_);
     if (waking_from_hidden) {
         RedrawWindow(hwnd_, nullptr, nullptr,
-                     RDW_INVALIDATE | RDW_UPDATENOW | RDW_ALLCHILDREN | RDW_FRAME);
+                     RDW_INVALIDATE | RDW_UPDATENOW | RDW_ALLCHILDREN);
         DwmFlush();
         cloak_guard.UncloakNow();
     } else {
@@ -1026,29 +1005,26 @@ void MainWindow::ShowAndFocus() {
         InvalidateRect(hwnd_chat_, nullptr, FALSE);
     }
 
-    SetFocus(hwnd_input_);
-
-    if (!settings_.capture_notice_shown && settings_.auto_capture_enabled) {
-        settings_.capture_notice_shown = true;
-        db_.SaveSettings(settings_);
-        PostMessageW(hwnd_, kMsgFirstCaptureNotice, 0, 0);
-    }
+    SetFocus(sidebar_open_ ? hwnd_sidebar_search_ : hwnd_input_);
 }
 
 void MainWindow::HideToTray() {
+    if (!visible_) return;
     visible_ = false;
     hovered_btn_ = ChromeBtnId::None;
     pressed_btn_ = ChromeBtnId::None;
     KillTimer(hwnd_, kTimerStreamRepaint);
     stream_timer_active_ = false;
 
+    // A pending "dirty" tick otherwise prevents all future posts until completion.
+    if (stream_running_) FlushPendingStreamDeltas();
     focus_.RestorePrevious(hwnd_);
 
-    // Release ALL GPU & page-cache resources while hidden to keep idle RAM ~2 MB
+    // Release render targets without forcing Windows to evict the hot working set.
     ReleaseChromeResources();
     renderer_.ReleaseDeviceResources();
     db_.ShrinkMemory();
-    SetProcessWorkingSetSize(GetCurrentProcess(), static_cast<SIZE_T>(-1), static_cast<SIZE_T>(-1));
+
 }
 
 void MainWindow::ExitApplication() {
@@ -1059,12 +1035,13 @@ void MainWindow::ExitApplication() {
     if (stream_bridge_) {
         stream_bridge_->alive.store(false, std::memory_order_release);
     }
+    StopStreaming();
     http_.Cancel();
     RECT rc{};
     if (visible_ && GetWindowRect(hwnd_, &rc)) {
         UINT dpi = platform::GetWindowDpiSafe(hwnd_);
         settings_.window_width = MulDiv(rc.right - rc.left, 96, static_cast<int>(dpi));
-        settings_.window_height = MulDiv(rc.bottom - rc.top, 96, static_cast<int>(dpi));
+        if (!compact_) settings_.window_height = MulDiv(rc.bottom - rc.top, 96, static_cast<int>(dpi));
     }
     db_.SaveSettings(settings_);
     tray_.Destroy();
@@ -1085,61 +1062,131 @@ void MainWindow::RegisterConfiguredHotkey(bool show_conflict_alert) {
     }
 }
 
-void MainWindow::StartNewConversation() {
+void MainWindow::SetHistoryOpen(bool open) {
+    capture_state_.CancelSend();
+    pressed_history_row_ = -1;
+    sidebar_open_ = open;
+    KillTimer(hwnd_, kTimerSearch);
+    if (open) RefreshHistoryList();
+    FitWindow();
+    LayoutControls();
+    SetFocus(open ? hwnd_sidebar_search_ : hwnd_input_);
+    if (open) SendMessageW(hwnd_sidebar_search_, EM_SETSEL, 0, -1);
+}
+
+void MainWindow::StartNewConversation(bool keep_draft) {
     StopStreaming();
+    hold_attachment_space_ = false;
     active_conv_id_ = 0;
     messages_.clear();
-    scroll_y_ = 0.0f;
+    scroll_y_ = 0;
     pending_scroll_to_msg_ = -1;
     auto_scroll_ = true;
     renderer_.InvalidateLayout();
-    ClearPendingImage();
-    InvalidateRect(hwnd_chat_, nullptr, FALSE);
-    SetFocus(hwnd_input_);
+    if (!keep_draft) {
+        SetWindowTextW(hwnd_input_, L"");
+        ClearPendingImage();
+    }
+    SetHistoryOpen(false);
 }
 
-void MainWindow::RefreshHistoryList(const std::string& search_query) {
-    history_items_ = search_query.empty()
+void MainWindow::RefreshHistoryList() {
+    pressed_history_row_ = -1;
+    int len = GetWindowTextLengthW(hwnd_sidebar_search_);
+    std::wstring query(len, L'\0');
+    if (len) GetWindowTextW(hwnd_sidebar_search_, query.data(), len+1);
+    history_items_ = query.empty()
         ? db_.ListConversations(kHistoryPageSize, 0)
-        : db_.SearchConversations(search_query, kHistoryPageSize);
-
+        : db_.SearchConversations(utf8::FromWide(query), kHistoryPageSize);
+    // WM_SETREDRAW can change WS_VISIBLE, so update visibility after populating the list.
+    SendMessageW(hwnd_sidebar_list_, WM_SETREDRAW, FALSE, 0);
     SendMessageW(hwnd_sidebar_list_, LB_RESETCONTENT, 0, 0);
     for (const auto& item : history_items_) {
-        std::wstring wt = utf8::ToWide(item.title);
-        SendMessageW(hwnd_sidebar_list_, LB_ADDSTRING, 0, reinterpret_cast<LPARAM>(wt.c_str()));
+        auto title = utf8::ToWide(item.title);
+        SendMessageW(hwnd_sidebar_list_, LB_ADDSTRING, 0, reinterpret_cast<LPARAM>(title.c_str()));
     }
+    if (!history_items_.empty()) SendMessageW(hwnd_sidebar_list_, LB_SETCURSEL, 0, 0);
+    SendMessageW(hwnd_sidebar_list_, WM_SETREDRAW, TRUE, 0);
+    if (sidebar_open_ && history_items_.empty() && GetFocus() == hwnd_sidebar_list_)
+        SetFocus(hwnd_sidebar_search_);
+    ShowWindow(hwnd_sidebar_list_, sidebar_open_ && !history_items_.empty() ? SW_SHOWNA : SW_HIDE);
+    InvalidateRect(hwnd_sidebar_list_, nullptr, TRUE);
+    InvalidateRect(hwnd_, nullptr, FALSE);
 }
 
-void MainWindow::LoadConversation(int64_t conversation_id) {
-    if (conversation_id <= 0) return;
-    StopStreaming();
-    active_conv_id_ = conversation_id;
-    messages_ = db_.GetMessages(conversation_id, 200, 0);
-    scroll_y_ = 0.0f;
-    pending_scroll_to_msg_ = -1;
-    auto_scroll_ = true;
-    renderer_.InvalidateLayout();
-    InvalidateRect(hwnd_chat_, nullptr, FALSE);
-    ScrollToBottom();
+void MainWindow::OpenSelectedConversation() {
+    auto sel = SendMessageW(hwnd_sidebar_list_, LB_GETCURSEL, 0, 0);
+    if (sel >= 0 && static_cast<size_t>(sel) < history_items_.size())
+        LoadConversation(history_items_[sel].id);
+}
+
+void MainWindow::ShowHistoryMenu(LPARAM position) {
+    HWND list = hwnd_sidebar_list_;
+    POINT point{GET_X_LPARAM(position), GET_Y_LPARAM(position)};
+    if (point.x == -1 && point.y == -1) {
+        auto row = SendMessageW(list, LB_GETCURSEL, 0, 0);
+        RECT rect{};
+        if (row == LB_ERR || SendMessageW(list, LB_GETITEMRECT, row, reinterpret_cast<LPARAM>(&rect)) == LB_ERR)
+            return;
+        point = {rect.left, rect.bottom};
+        ClientToScreen(list, &point);
+    } else {
+        POINT client = point;
+        ScreenToClient(list, &client);
+        int row = HistoryRowAt(list, client);
+        if (row < 0) return;
+        SendMessageW(list, LB_SETCURSEL, row, 0);
+        SetFocus(list);
+    }
+
+    auto row = SendMessageW(list, LB_GETCURSEL, 0, 0);
+    if (row < 0 || static_cast<size_t>(row) >= history_items_.size()) return;
+    auto item = history_items_[row];
+    HMENU menu = CreatePopupMenu();
+    if (!menu) return;
+    AppendMenuW(menu, MF_STRING, 1, L"删除对话");
+    UINT command = TrackPopupMenu(menu, TPM_RETURNCMD | TPM_RIGHTBUTTON, point.x, point.y, 0, hwnd_, nullptr);
+    DestroyMenu(menu);
+    if (command == 1 && sidebar_open_) DeleteConversation(std::move(item));
+}
+
+void MainWindow::LoadConversation(int64_t id) {
+    if (id <= 0) return;
+    if (id != active_conv_id_) {
+        StopStreaming();
+        auto rows = db_.GetRecentMessages(id, 200);
+        active_conv_id_ = id;
+        messages_ = std::move(rows);
+        scroll_y_ = 0;
+        pending_scroll_to_msg_ = -1;
+        auto_scroll_ = true;
+        renderer_.InvalidateLayout();
+    }
+    SetHistoryOpen(false);
 }
 
 void MainWindow::DeleteSelectedConversation() {
-    int sel = static_cast<int>(SendMessageW(hwnd_sidebar_list_, LB_GETCURSEL, 0, 0));
-    if (sel < 0 || sel >= static_cast<int>(history_items_.size())) return;
-    int64_t id = history_items_[sel].id;
-    db_.DeleteConversation(id);
-    if (active_conv_id_ == id) {
-        StartNewConversation();
+    auto sel = SendMessageW(hwnd_sidebar_list_, LB_GETCURSEL, 0, 0);
+    if (sel < 0 || static_cast<size_t>(sel) >= history_items_.size()) return;
+    DeleteConversation(history_items_[sel]);
+}
+
+void MainWindow::DeleteConversation(ConversationSummary item) {
+    auto question = L"删除「" + utf8::ToWide(item.title) + L"」及其本地消息和附件？";
+    if (MessageBoxW(hwnd_, question.c_str(), L"删除对话", MB_YESNO | MB_DEFBUTTON2 | MB_ICONWARNING) != IDYES) return;
+    if (active_conv_id_ == item.id) StopStreaming();
+    if (!db_.DeleteConversation(item.id)) {
+        MessageBoxW(hwnd_, L"未能删除对话，请重试。", L"FlashAsk", MB_ICONERROR);
+        return;
     }
-    RefreshHistoryList();
+    if (active_conv_id_ == item.id) StartNewConversation();
+    else RefreshHistoryList();
 }
 
 void MainWindow::TryPasteClipboardImage() {
     bool added = false;
-    size_t remain = capture::PendingCaptureState::kMaxImages > capture_state_.ImageCount()
-                        ? (capture::PendingCaptureState::kMaxImages - capture_state_.ImageCount())
-                        : 0;
-    if (remain == 0) return;
+    size_t remain = capture_state_.AvailableSlots();
+    if (remain == 0) { notice_ = L"最多附 6 张"; UpdateButtonStates(); return; }
 
     if (IsClipboardFormatAvailable(CF_BITMAP)) {
         auto img = capture::ScreenCapture::CaptureFromClipboard(hwnd_);
@@ -1153,9 +1200,10 @@ void MainWindow::TryPasteClipboardImage() {
         }
     }
 
+    notice_ = added ? L"" : (capture_state_.AvailableSlots() ? L"无法读取图片" : L"最多附 6 张");
+    UpdateButtonStates();
     if (added) {
         UpdateAttachmentBar();
-        UpdateButtonStates();
     }
 }
 
@@ -1164,7 +1212,7 @@ void MainWindow::HandleDroppedFiles(HDROP hdrop) {
     UINT count = DragQueryFileW(hdrop, 0xFFFFFFFF, nullptr, 0);
     bool added = false;
     for (UINT i = 0; i < count; ++i) {
-        if (capture_state_.ImageCount() >= capture::PendingCaptureState::kMaxImages) break;
+        if (!capture_state_.AvailableSlots()) break;
         UINT len = DragQueryFileW(hdrop, i, nullptr, 0);
         if (len == 0 || len >= 4096) continue;
         std::wstring path(len, L'\0');
@@ -1175,14 +1223,16 @@ void MainWindow::HandleDroppedFiles(HDROP hdrop) {
         }
     }
     DragFinish(hdrop);
+    notice_ = added ? L"" : (capture_state_.AvailableSlots() ? L"无法读取图片" : L"最多附 6 张");
+    UpdateButtonStates();
     if (added) {
         UpdateAttachmentBar();
-        UpdateButtonStates();
         if (visible_) SetFocus(hwnd_input_);
     }
 }
 
 void MainWindow::ClearPendingImage() {
+    hold_attachment_space_ = false;
     capture_state_.Clear();
     SetThumbnailBitmap(nullptr);
     UpdateAttachmentBar();
@@ -1190,16 +1240,7 @@ void MainWindow::ClearPendingImage() {
 }
 
 void MainWindow::SendCurrentInput() {
-    if (stream_running_) {
-        StopStreaming();
-        return;
-    }
-
-    if (!security::CredentialStore::HasApiKey()) {
-        MessageBoxW(hwnd_, L"请先在设置中配置 DeepSeek API Key。", L"FlashAsk", MB_OK | MB_ICONINFORMATION);
-        OpenSettings();
-        return;
-    }
+    if (stream_running_ || sidebar_open_ || capture_state_.IsSendWaiting() || ime_composing_) return;
 
     int len = GetWindowTextLengthW(hwnd_input_);
     std::wstring wtext(static_cast<size_t>(len), L'\0');
@@ -1215,6 +1256,11 @@ void MainWindow::SendCurrentInput() {
         return;
     }
 
+    if (!security::CredentialStore::HasApiKey()) {
+        OpenSettings();
+        return;
+    }
+    notice_.clear();
     if (capture_state_.RequestSendWaitIfEncoding()) {
         UpdateButtonStates();
         return;
@@ -1223,7 +1269,7 @@ void MainWindow::SendCurrentInput() {
     if (active_conv_id_ == 0) {
         std::string title = network::GenerateLocalTitle(text.empty() ? "屏幕提问" : text);
         active_conv_id_ = db_.CreateConversation(title);
-        RefreshHistoryList();
+        if (!active_conv_id_) { notice_ = L"保存失败"; UpdateButtonStates(); return; }
     }
 
     Message user_msg;
@@ -1233,24 +1279,21 @@ void MainWindow::SendCurrentInput() {
     user_msg.status = MessageStatus::Complete;
     user_msg.created_at = NowSec();
 
-    auto ready_imgs = capture_state_.TakeReadyImages();
-    if (!ready_imgs.empty()) {
-        user_msg.images = std::move(ready_imgs);
-        SetThumbnailBitmap(nullptr);
-        UpdateAttachmentBar();
-    }
-
+    user_msg.images = capture_state_.ReadyImages();
     user_msg.id = db_.InsertMessage(user_msg);
+    if (!user_msg.id) { notice_ = L"保存失败"; UpdateButtonStates(); return; }
     messages_.push_back(std::move(user_msg));
-
+    notice_.clear();
     SetWindowTextW(hwnd_input_, L"");
+    ClearPendingImage();
     StartStreamForCurrentConversation();
 }
 
 void MainWindow::RegenerateLastReply() {
     if (stream_running_ || messages_.empty()) return;
+    if (!security::CredentialStore::HasApiKey()) { OpenSettings(); return; }
     if (messages_.back().role == MessageRole::Assistant) {
-        db_.DeleteMessage(messages_.back().id);
+        if (!db_.DeleteMessage(messages_.back().id)) return;
         messages_.pop_back();
         renderer_.InvalidateLayout();
     }
@@ -1266,7 +1309,6 @@ void MainWindow::StartStreamForCurrentConversation() {
         return;
     }
 
-    std::vector<Message> request_history = messages_;
 
     Message assistant_msg;
     assistant_msg.conversation_id = active_conv_id_;
@@ -1274,6 +1316,12 @@ void MainWindow::StartStreamForCurrentConversation() {
     assistant_msg.status = MessageStatus::Streaming;
     assistant_msg.created_at = NowSec();
     assistant_msg.id = db_.InsertMessage(assistant_msg);
+    if (!assistant_msg.id) {
+        SecureZeroMemory(api_key.data(), api_key.size());
+        notice_ = L"保存失败";
+        UpdateButtonStates();
+        return;
+    }
     messages_.push_back(std::move(assistant_msg));
 
     streaming_conv_id_ = active_conv_id_;
@@ -1351,7 +1399,7 @@ void MainWindow::StartStreamForCurrentConversation() {
     uint64_t gen = 0;
     {
         std::lock_guard<std::mutex> lock(bridge->mutex);
-        gen = http_.StartChatStream(api_key, request_history, opts, std::move(cb));
+        gen = http_.StartChatStream(api_key, messages_, opts, std::move(cb));
         active_stream_gen_ = gen;
         bridge->active_gen = gen;
     }
@@ -1371,15 +1419,16 @@ void MainWindow::StartStreamForCurrentConversation() {
 void MainWindow::StopStreaming() {
     if (!stream_running_) return;
     http_.Cancel();
-    // Mark current generation inactive immediately so UI feels instant & responsive
     stream_running_ = false;
+    active_stream_gen_ = 0;
     KillTimer(hwnd_, kTimerStreamRepaint);
     stream_timer_active_ = false;
-    FlushPendingStreamDeltas();
     {
         std::lock_guard<std::mutex> lock(stream_bridge_->mutex);
         stream_bridge_->active_gen = 0;
+        stream_bridge_->has_finished = false;
     }
+    FlushPendingStreamDeltas();
     if (streaming_conv_id_ == active_conv_id_ && streaming_msg_idx_ < messages_.size()) {
         auto& m = messages_[streaming_msg_idx_];
         if (m.status == MessageStatus::Streaming) {
@@ -1424,18 +1473,8 @@ void MainWindow::FlushPendingStreamDeltas() {
 
     if (visible_) {
         InvalidateRect(hwnd_chat_, nullptr, FALSE);
-        if (auto_scroll_) ScrollToBottom();
     }
 }
-
-void MainWindow::ScrollToBottom() {
-    RECT rc{};
-    if (!hwnd_chat_ || !GetClientRect(hwnd_chat_, &rc)) return;
-    UINT dpi = platform::GetWindowDpiSafe(hwnd_);
-    float vh = static_cast<float>(rc.bottom - rc.top) / (static_cast<float>(dpi) / 96.0f);
-    scroll_y_ = std::max(0.0f, total_doc_height_ - vh);
-}
-
 
 void MainWindow::OpenImagePreview(const ImageAttachment& img, int64_t key_id) {
     if (img.base64_data.empty()) return;
@@ -1443,31 +1482,11 @@ void MainWindow::OpenImagePreview(const ImageAttachment& img, int64_t key_id) {
         auto bytes = capture::Base64Decode(img.base64_data);
         if (bytes.empty()) return;
 
-        wchar_t* appdata = nullptr;
-        std::filesystem::path dir;
-        if (SUCCEEDED(SHGetKnownFolderPath(FOLDERID_LocalAppData, 0, nullptr, &appdata)) && appdata) {
-            dir = std::filesystem::path(appdata) / L"FlashAsk" / L"preview_cache";
-            CoTaskMemFree(appdata);
-        } else {
-            dir = std::filesystem::temp_directory_path() / L"FlashAskPreview";
-        }
+        auto dir = PreviewDirectory();
+        if (dir.empty()) return;
         std::error_code ec;
         std::filesystem::create_directories(dir, ec);
-
-        // Keep at most 10 cached preview files on disk so storage stays tiny.
-        std::vector<std::filesystem::directory_entry> existing;
-        for (const auto& entry : std::filesystem::directory_iterator(dir, ec)) {
-            if (entry.is_regular_file(ec)) existing.push_back(entry);
-        }
-        if (existing.size() >= 10) {
-            std::sort(existing.begin(), existing.end(), [](const auto& a, const auto& b) {
-                std::error_code e1, e2;
-                return a.last_write_time(e1) < b.last_write_time(e2);
-            });
-            for (size_t i = 0; i + 9 < existing.size(); ++i) {
-                std::filesystem::remove(existing[i].path(), ec);
-            }
-        }
+        if (ec || !PrunePreviews(dir, 9)) return;
 
         const wchar_t* ext = (img.mime_type == "image/jpeg") ? L".jpg" : L".png";
         std::filesystem::path out_path = dir / (L"shot_" + std::to_wstring(key_id) + ext);
@@ -1487,23 +1506,40 @@ void MainWindow::OpenImagePreview(const ImageAttachment& img, int64_t key_id) {
 }
 
 void MainWindow::OpenSettings() {
+    capture_state_.CancelSend();
     auto res = ShowSettingsDialog(hwnd_, settings_);
+    key_configured_ = security::CredentialStore::HasApiKey();
+    LayoutControls();
+    SetFocus(sidebar_open_ ? hwnd_sidebar_search_ : hwnd_input_);
     if (!res.saved) return;
 
     bool hotkey_changed = (res.settings.hotkey_modifiers != settings_.hotkey_modifiers ||
                            res.settings.hotkey_vk != settings_.hotkey_vk);
+    auto previous = hotkey_.Current();
+    bool had_hotkey = hotkey_.IsRegistered();
     settings_ = res.settings;
-    db_.SaveSettings(settings_);
-    ApplyTheme();
-
-    if (hotkey_changed) {
+    if (hotkey_changed || !had_hotkey) {
         RegisterConfiguredHotkey(true);
+        if (!hotkey_.IsRegistered() && had_hotkey) {
+            settings_.hotkey_modifiers = previous.modifiers;
+            settings_.hotkey_vk = previous.vk;
+            RegisterConfiguredHotkey(true);
+        }
     }
+    if (!db_.SaveSettings(settings_))
+        MessageBoxW(hwnd_, L"本地偏好未能保存。", L"FlashAsk", MB_ICONWARNING);
+    ApplyTheme();
     if (res.clear_history_requested) {
         StopStreaming();
-        db_.ClearAllHistory();
-        StartNewConversation();
-        RefreshHistoryList();
+        if (db_.ClearAllHistory()) {
+            StartNewConversation(false);
+            history_items_.clear();
+            SendMessageW(hwnd_sidebar_list_, LB_RESETCONTENT, 0, 0);
+            SetWindowTextW(hwnd_sidebar_search_, L"");
+            if (!PrunePreviews(PreviewDirectory(), 0))
+                MessageBoxW(hwnd_, L"历史已清空，部分预览文件无法删除。请关闭图片查看器后重试。", L"FlashAsk", MB_ICONWARNING);
+        }
+        else MessageBoxW(hwnd_, L"清空失败，请重试。", L"FlashAsk", MB_ICONERROR);
     }
 }
 
@@ -1525,6 +1561,43 @@ void MainWindow::CopyTextToClipboard(const std::string& utf8_text) {
         }
     }
     CloseClipboard();
+}
+
+LRESULT CALLBACK MainWindow::HistoryListSubclassProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp,
+                                                     UINT_PTR subclass_id, DWORD_PTR data) {
+    auto* self = reinterpret_cast<MainWindow*>(data);
+    switch (msg) {
+        case WM_LBUTTONDOWN:
+            self->pressed_history_row_ = HistoryRowAt(hwnd, {GET_X_LPARAM(lp), GET_Y_LPARAM(lp)});
+            break;
+        case WM_LBUTTONUP: {
+            int pressed = self->pressed_history_row_;
+            self->pressed_history_row_ = -1;
+            if (pressed < 0) break;
+            int released = HistoryRowAt(hwnd, {GET_X_LPARAM(lp), GET_Y_LPARAM(lp)});
+            LRESULT result = DefSubclassProc(hwnd, msg, wp, lp);
+            if (released == pressed && self->sidebar_open_) {
+                SendMessageW(hwnd, LB_SETCURSEL, released, 0);
+                SendMessageW(self->hwnd_, WM_COMMAND, MAKEWPARAM(kIdSidebarList, kHistoryOpenClick),
+                             reinterpret_cast<LPARAM>(hwnd));
+            }
+            return result;
+        }
+        case WM_CAPTURECHANGED:
+            self->pressed_history_row_ = -1;
+            break;
+        case WM_RBUTTONUP: {
+            POINT point{GET_X_LPARAM(lp), GET_Y_LPARAM(lp)};
+            ClientToScreen(hwnd, &point);
+            SendMessageW(self->hwnd_, WM_CONTEXTMENU, reinterpret_cast<WPARAM>(hwnd),
+                         MAKELPARAM(point.x, point.y));
+            return 0;
+        }
+        case WM_NCDESTROY:
+            RemoveWindowSubclass(hwnd, HistoryListSubclassProc, subclass_id);
+            break;
+    }
+    return DefSubclassProc(hwnd, msg, wp, lp);
 }
 
 LRESULT CALLBACK MainWindow::StaticWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
@@ -1563,17 +1636,19 @@ LRESULT CALLBACK MainWindow::ChatViewportProc(HWND hwnd, UINT msg, WPARAM wp, LP
     switch (msg) {
         case WM_PAINT: {
             PAINTSTRUCT ps{};
-            BeginPaint(hwnd, &ps);
+            HDC dc = BeginPaint(hwnd, &ps);
+            bool painted = false;
             try {
-                self->renderer_.Render(hwnd, self->messages_, self->stream_running_,
+                painted = self->renderer_.Render(hwnd, self->messages_, self->stream_running_,
                                        self->scroll_y_, self->total_doc_height_,
-                                       self->pending_scroll_to_msg_);
-                self->pending_scroll_to_msg_ = -1;
+                                       self->pending_scroll_to_msg_, self->auto_scroll_);
+                if (painted) self->pending_scroll_to_msg_ = -1;
             } catch (const std::exception& ex) {
                 platform::LogDiagnostic("chat_render", ex.what());
             } catch (...) {
                 platform::LogDiagnostic("chat_render", "unknown exception");
             }
+            if (!painted) FillRect(dc, &ps.rcPaint, self->bg_brush_);
             EndPaint(hwnd, &ps);
             return 0;
         }
@@ -1613,12 +1688,11 @@ LRESULT CALLBACK MainWindow::ChatViewportProc(HWND hwnd, UINT msg, WPARAM wp, LP
             float scale = static_cast<float>(platform::GetWindowDpiSafe(hwnd)) / 96.0f;
             float dx = static_cast<float>(GET_X_LPARAM(lp)) / scale;
             float dy = static_cast<float>(GET_Y_LPARAM(lp)) / scale;
-            if (self->chat_selecting_) {
-                self->chat_selecting_ = false;
-                ReleaseCapture();
-            }
+            if (!self->chat_selecting_) return 0;
+            self->chat_selecting_ = false;
+            ReleaseCapture();
             float drag_dist = std::hypot(dx - self->chat_down_x_, dy - self->chat_down_y_);
-            if (drag_dist > 3.0f && self->renderer_.HasSelection()) {
+            if (drag_dist > 3.0f) {
                 InvalidateRect(hwnd, nullptr, FALSE);
                 return 0;
             }
@@ -1634,7 +1708,7 @@ LRESULT CALLBACK MainWindow::ChatViewportProc(HWND hwnd, UINT msg, WPARAM wp, LP
             } else if (hit.action == render::HitActionType::CopyCode ||
                        hit.action == render::HitActionType::CopyMessage) {
                 self->CopyTextToClipboard(hit.payload);
-            } else if (hit.action == render::HitActionType::Regenerate) {
+            } else if (hit.action == render::HitActionType::Regenerate && hit.message_index+1 == self->messages_.size()) {
                 self->RegenerateLastReply();
             } else if (hit.action == render::HitActionType::OpenUrl) {
                 platform::OpenExternalUrlSafe(hit.payload.c_str());
@@ -1675,6 +1749,9 @@ LRESULT CALLBACK MainWindow::ChatViewportProc(HWND hwnd, UINT msg, WPARAM wp, LP
             }
             return 0;
         }
+        case WM_CAPTURECHANGED:
+            self->chat_selecting_ = false;
+            return 0;
         case WM_RBUTTONUP: {
             if (self->renderer_.HasSelection()) {
                 HMENU menu = CreatePopupMenu();
@@ -1721,19 +1798,28 @@ LRESULT CALLBACK MainWindow::InputEditSubclassProc(HWND hwnd, UINT msg, WPARAM w
     if (!self) return DefWindowProcW(hwnd, msg, wp, lp);
 
     switch (msg) {
-        case WM_SETFOCUS:
-            self->input_focused_ = true;
-            InvalidateRect(self->hwnd_, nullptr, FALSE);
-            break;
-        case WM_KILLFOCUS:
-            self->input_focused_ = false;
-            InvalidateRect(self->hwnd_, nullptr, FALSE);
+        case WM_PRINTCLIENT:
+        case WM_PAINT: {
+            LRESULT result = CallWindowProcW(self->orig_edit_proc_, hwnd, msg, wp, lp);
+            if (!GetWindowTextLengthW(hwnd) && !self->ime_composing_) {
+                const size_t index = self->greeting_index_ < kGreetings.size() ? self->greeting_index_ : 0;
+                const wchar_t* hint = kGreetings[index];
+                PaintEditHint(hwnd, msg == WM_PRINTCLIENT ? reinterpret_cast<HDC>(wp) : nullptr,
+                              self->palette_, hint, MulDiv(4, platform::GetWindowDpiSafe(hwnd), 96));
+            }
+            return result;
+        }
+        case WM_SETTEXT:
+            self->capture_state_.CancelSend(); // Multiline EDIT need not emit EN_CHANGE for WM_SETTEXT.
             break;
         case WM_IME_STARTCOMPOSITION:
+            self->capture_state_.CancelSend();
             self->ime_composing_ = true;
+            InvalidateRect(hwnd, nullptr, TRUE);
             break;
         case WM_IME_ENDCOMPOSITION:
             self->ime_composing_ = false;
+            InvalidateRect(hwnd, nullptr, TRUE);
             break;
         case WM_KEYDOWN: {
             bool ctrl = (GetKeyState(VK_CONTROL) & 0x8000) != 0;
@@ -1755,7 +1841,7 @@ LRESULT CALLBACK MainWindow::InputEditSubclassProc(HWND hwnd, UINT msg, WPARAM w
                     }
                 }
                 if (!active_ime) {
-                    self->SendCurrentInput();
+                    if (!(lp & (1LL << 30))) self->SendCurrentInput();
                     return 0;
                 }
             } else if (ctrl && !shift && wp == 'N') {
@@ -1778,6 +1864,7 @@ LRESULT CALLBACK MainWindow::InputEditSubclassProc(HWND hwnd, UINT msg, WPARAM w
             break;
         }
         case WM_CHAR:
+            if (wp == 22 && (IsClipboardFormatAvailable(CF_BITMAP) || IsClipboardFormatAvailable(CF_HDROP))) return 0;
             if (wp == VK_RETURN && !(GetKeyState(VK_SHIFT) & 0x8000) && !self->ime_composing_) {
                 return 0;
             }
@@ -1786,9 +1873,73 @@ LRESULT CALLBACK MainWindow::InputEditSubclassProc(HWND hwnd, UINT msg, WPARAM w
     return CallWindowProcW(self->orig_edit_proc_, hwnd, msg, wp, lp);
 }
 
+bool MainWindow::HandleShortcut(const MSG& m) {
+    if (m.message != WM_KEYDOWN || ime_composing_ || !IsChild(hwnd_, m.hwnd)) return false;
+    bool ctrl = (GetKeyState(VK_CONTROL) & 0x8000) != 0;
+    if (ctrl && (m.wParam == 'H' || m.wParam == 'N')) {
+        if (!(m.lParam & (1LL<<30))) {
+            if (m.wParam == 'H') SetHistoryOpen(!sidebar_open_);
+            else StartNewConversation();
+        }
+        return true;
+    }
+    if (!sidebar_open_) return false;
+    if (m.hwnd == hwnd_sidebar_search_) {
+        HIMC imc = ImmGetContext(m.hwnd);
+        if (imc) {
+            LONG composing = ImmGetCompositionStringW(imc, GCS_COMPSTR, nullptr, 0);
+            ImmReleaseContext(m.hwnd, imc);
+            if (composing > 0 || m.wParam == VK_PROCESSKEY) return false;
+        }
+    }
+    if (m.wParam == VK_ESCAPE) SetHistoryOpen(false);
+    else if (m.wParam == VK_RETURN) {
+        if (m.hwnd == hwnd_sidebar_search_) RefreshHistoryList();
+        OpenSelectedConversation();
+    } else if (m.wParam == VK_DOWN && m.hwnd == hwnd_sidebar_search_) {
+        KillTimer(hwnd_, kTimerSearch);
+        RefreshHistoryList();
+        if (!history_items_.empty()) SetFocus(hwnd_sidebar_list_);
+    } else if (m.wParam == VK_TAB) {
+        if (!history_items_.empty() || m.hwnd != hwnd_sidebar_search_)
+            SetFocus(m.hwnd == hwnd_sidebar_search_ ? hwnd_sidebar_list_ : hwnd_sidebar_search_);
+    } else if (m.wParam == VK_DELETE && m.hwnd == hwnd_sidebar_list_) DeleteSelectedConversation();
+    else return false;
+    return true;
+}
+
 LRESULT MainWindow::HandleMessage(UINT msg, WPARAM wp, LPARAM lp) {
     switch (msg) {
+        case WM_NCCREATE: {
+            // Retain WS_THICKFRAME for native resizing. Win32 and DWM must not paint it.
+            const DWMNCRENDERINGPOLICY policy = DWMNCRP_DISABLED;
+            DwmSetWindowAttribute(hwnd_, DWMWA_NCRENDERING_POLICY, &policy, sizeof(policy));
+            const BOOL no_transitions = TRUE;
+            DwmSetWindowAttribute(hwnd_, DWMWA_TRANSITIONS_FORCEDISABLED, &no_transitions, sizeof(no_transitions));
+            return DefWindowProcW(hwnd_, msg, wp, lp);
+        }
+        case WM_NCCALCSIZE:
+        case WM_NCPAINT:
+            return 0;
+        case WM_NCACTIVATE:
+            return DefWindowProcW(hwnd_, msg, wp, -1);
+        case WM_GETMINMAXINFO: {
+            auto limits = reinterpret_cast<MINMAXINFO*>(lp);
+            int dpi = platform::GetWindowDpiSafe(hwnd_);
+            limits->ptMinTrackSize.x = MulDiv(480, dpi, 96);
+            limits->ptMinTrackSize.y = MulDiv(compact_ ? compact_height_ : 360, dpi, 96);
+            return 0;
+        }
+        case WM_EXITSIZEMOVE: {
+            RECT r{};
+            GetWindowRect(hwnd_, &r);
+            int dpi = platform::GetWindowDpiSafe(hwnd_);
+            settings_.window_width = MulDiv(r.right-r.left,96,dpi);
+            if (!compact_) settings_.window_height = MulDiv(r.bottom-r.top,96,dpi);
+            return 0;
+        }
         case WM_HOTKEY:
+            if (!IsWindowEnabled(hwnd_)) return 0;
             if (wp == platform::HotkeyManager::kToggleHotkeyId) {
                 ToggleVisibility();
                 return 0;
@@ -1796,26 +1947,15 @@ LRESULT MainWindow::HandleMessage(UINT msg, WPARAM wp, LPARAM lp) {
             break;
 
         case kMsgWakeExisting:
-            ShowAndFocus();
+            if (IsWindowEnabled(hwnd_)) ShowAndFocus();
             return 0;
 
         case kMsgCaptureEncoded:
             HandleAsyncCaptureCompleted();
             return 0;
 
-        case kMsgFirstCaptureNotice:
-            MessageBoxW(
-                hwnd_,
-                L"FlashAsk 默认已开启「附带截屏」功能：\n\n"
-                L"• 每次按快捷键唤醒窗口时，会自动截取当前屏幕完整画面。\n"
-                L"• 截图仅保留在本地内存，只有在您主动按下发送后才会随问题一同上传至 DeepSeek。\n"
-                L"• 您可随时点击输入框左下角的相机图标关闭此功能，或点击缩略图右侧 × 移除当前画面。",
-                L"FlashAsk 隐私提示",
-                MB_OK | MB_ICONINFORMATION);
-            SetFocus(hwnd_input_);
-            return 0;
-
         case platform::TrayIcon::kTrayCallbackMsg:
+            if (!IsWindowEnabled(hwnd_)) return 0;
             if (lp == WM_LBUTTONUP) {
                 ToggleVisibility();
             } else if (lp == WM_RBUTTONUP) {
@@ -1824,19 +1964,22 @@ LRESULT MainWindow::HandleMessage(UINT msg, WPARAM wp, LPARAM lp) {
             return 0;
 
         case WM_NCHITTEST: {
-            LRESULT hit = DefWindowProcW(hwnd_, msg, wp, lp);
-            if (hit == HTCLIENT) {
-                POINT pt{GET_X_LPARAM(lp), GET_Y_LPARAM(lp)};
-                ScreenToClient(hwnd_, &pt);
-                float scale = static_cast<float>(platform::GetWindowDpiSafe(hwnd_)) / 96.0f;
-                float dx = static_cast<float>(pt.x) / scale;
-                float dy = static_cast<float>(pt.y) / scale;
-                // Draggable top bar ONLY where no icon button is located
-                if (dy < top_h_dip_ && HitTestButton(dx, dy) == ChromeBtnId::None) {
-                    return HTCAPTION;
-                }
+            POINT pt{GET_X_LPARAM(lp), GET_Y_LPARAM(lp)};
+            ScreenToClient(hwnd_, &pt);
+            float scale = static_cast<float>(platform::GetWindowDpiSafe(hwnd_)) / 96.0f;
+            float dx = static_cast<float>(pt.x) / scale;
+            float dy = static_cast<float>(pt.y) / scale;
+            RECT rc{};
+            GetClientRect(hwnd_, &rc);
+            bool l = dx < 6, r = dx >= rc.right / scale - 6;
+            bool t = !compact_ && dy < 5, b = !compact_ && dy >= rc.bottom / scale - 6;
+            if (l) return t ? HTTOPLEFT : b ? HTBOTTOMLEFT : HTLEFT;
+            if (r) return t ? HTTOPRIGHT : b ? HTBOTTOMRIGHT : HTRIGHT;
+            if (t || b) return t ? HTTOP : HTBOTTOM;
+            if (dy < drag_strip_dip_ && HitTestButton(dx, dy) == ChromeBtnId::None) {
+                return HTCAPTION;
             }
-            return hit;
+            return HTCLIENT;
         }
 
         case WM_MOUSEMOVE: {
@@ -1859,7 +2002,7 @@ LRESULT MainWindow::HandleMessage(UINT msg, WPARAM wp, LPARAM lp) {
 
         case WM_MOUSELEAVE:
             mouse_tracking_ = false;
-            if (hovered_btn_ != ChromeBtnId::None || pressed_btn_ != ChromeBtnId::None) {
+            if (GetCapture() != hwnd_ && hovered_btn_ != ChromeBtnId::None) {
                 hovered_btn_ = ChromeBtnId::None;
                 pressed_btn_ = ChromeBtnId::None;
                 UpdateHoverTooltip(ChromeBtnId::None);
@@ -1881,11 +2024,20 @@ LRESULT MainWindow::HandleMessage(UINT msg, WPARAM wp, LPARAM lp) {
             ChromeBtnId h = HitTestButton(dx, dy);
             if (h != ChromeBtnId::None) {
                 pressed_btn_ = h;
+                pressed_stop_ = stream_running_;
+                pressed_wait_ = capture_state_.IsSendWaiting();
                 SetCapture(hwnd_);
                 InvalidateRect(hwnd_, nullptr, FALSE);
                 return 0;
             }
-            // Clicking inside the composer card outside the edit box focuses the edit box
+            if (sidebar_open_) return 0;
+            for (size_t i=0; i<attachment_slots_.size(); ++i) {
+                if (Contains(attachment_slots_[i], dx, dy)) {
+                    pressed_attachment_ = static_cast<int>(i);
+                    SetCapture(hwnd_);
+                    return 0;
+                }
+            }
             if (dx >= composer_rect_.left && dx <= composer_rect_.right &&
                 dy >= composer_rect_.top && dy <= composer_rect_.bottom) {
                 SetFocus(hwnd_input_);
@@ -1902,22 +2054,34 @@ LRESULT MainWindow::HandleMessage(UINT msg, WPARAM wp, LPARAM lp) {
                 ChromeBtnId down = pressed_btn_;
                 pressed_btn_ = ChromeBtnId::None;
                 ReleaseCapture();
+                // An answer can finish between mouse down and up. A stop click must never send a draft.
+                if (down == Id::Send && (pressed_stop_ != stream_running_ ||
+                                         pressed_wait_ != capture_state_.IsSendWaiting())) return 0;
                 if (HitTestButton(dx, dy) == down) {
                     HandleButtonClick(down);
                 }
                 InvalidateRect(hwnd_, nullptr, FALSE);
                 return 0;
             }
-            if (const auto* first_img = capture_state_.FirstReadyImage();
-                first_img != nullptr &&
-                dx >= attach_rect_.left && dx <= attach_rect_.right - 28.0f &&
-                dy >= attach_rect_.top && dy <= attach_rect_.bottom) {
-                OpenImagePreview(*first_img, 0);
+            if (pressed_attachment_ >= 0) {
+                size_t i = pressed_attachment_;
+                pressed_attachment_ = -1;
+                ReleaseCapture();
+                if (i < attachment_slots_.size() && Contains(attachment_slots_[i], dx, dy)
+                    && HitTestButton(dx, dy) == Id::None) {
+                    if (capture_state_.IsEncoding() && i == 0) return 0;
+                    size_t idx = i - (capture_state_.IsEncoding() ? 1 : 0);
+                    if (idx < capture_state_.ImageCount())
+                        OpenImagePreview(capture_state_.ReadyImages()[idx], -1-static_cast<int64_t>(i));
+                }
                 return 0;
             }
             break;
         }
-
+        case WM_CAPTURECHANGED:
+            pressed_btn_ = Id::None;
+            pressed_attachment_ = -1;
+            return 0;
         case WM_ERASEBKGND:
             return 1;
 
@@ -1938,14 +2102,16 @@ LRESULT MainWindow::HandleMessage(UINT msg, WPARAM wp, LPARAM lp) {
         case WM_CTLCOLORSTATIC: {
             HDC dc = reinterpret_cast<HDC>(wp);
             SetTextColor(dc, ToColorRef(palette_.text_primary));
-            SetBkColor(dc, ToColorRef(palette_.bg_input));
-            return reinterpret_cast<LRESULT>(input_brush_);
+            const bool plain = reinterpret_cast<HWND>(lp) == hwnd_input_ && compact_ && !sidebar_open_;
+            SetBkColor(dc, ToColorRef(plain ? palette_.bg_window : palette_.bg_input));
+            return reinterpret_cast<LRESULT>(plain ? bg_brush_ : input_brush_);
         }
         case WM_CTLCOLOREDIT: {
             HDC dc = reinterpret_cast<HDC>(wp);
             SetTextColor(dc, ToColorRef(palette_.text_primary));
-            SetBkColor(dc, ToColorRef(palette_.bg_input));
-            return reinterpret_cast<LRESULT>(input_brush_);
+            const bool plain = reinterpret_cast<HWND>(lp) == hwnd_input_ && compact_ && !sidebar_open_;
+            SetBkColor(dc, ToColorRef(plain ? palette_.bg_window : palette_.bg_input));
+            return reinterpret_cast<LRESULT>(plain ? bg_brush_ : input_brush_);
         }
         case WM_CTLCOLORLISTBOX: {
             HDC dc = reinterpret_cast<HDC>(wp);
@@ -1954,20 +2120,55 @@ LRESULT MainWindow::HandleMessage(UINT msg, WPARAM wp, LPARAM lp) {
             return reinterpret_cast<LRESULT>(sidebar_brush_);
         }
 
+        case WM_CONTEXTMENU:
+            if (sidebar_open_ && reinterpret_cast<HWND>(wp) == hwnd_sidebar_list_) {
+                ShowHistoryMenu(lp);
+                return 0;
+            }
+            break;
+        case WM_DRAWITEM: {
+            auto d = reinterpret_cast<DRAWITEMSTRUCT*>(lp);
+            if (wp != kIdSidebarList || d->itemID >= history_items_.size()) break;
+            auto& item = history_items_[d->itemID];
+            RECT r = d->rcItem;
+            bool selected = (d->itemState & ODS_SELECTED) != 0;
+            const UINT dpi = platform::GetWindowDpiSafe(hwnd_);
+            const int saved = SaveDC(d->hDC);
+            // The listbox can repaint just one row on selection changes. Clear its
+            // full bounds first so the corners also return to the page color.
+            FillRect(d->hDC, &r, sidebar_brush_);
+            if (selected) {
+                const int gap = MulDiv(3, dpi, 96);
+                const int diameter = MulDiv(20, dpi, 96);
+                SelectObject(d->hDC, GetStockObject(DC_BRUSH));
+                SelectObject(d->hDC, GetStockObject(NULL_PEN));
+                SetDCBrushColor(d->hDC, ToColorRef(palette_.bg_active_pill));
+                RoundRect(d->hDC, r.left, r.top + gap, r.right, r.bottom - gap, diameter, diameter);
+            }
+            SetBkMode(d->hDC, TRANSPARENT);
+            SetTextColor(d->hDC, ToColorRef(selected ? palette_.accent : palette_.text_primary));
+            r.left += MulDiv(12, dpi, 96);
+            auto title = utf8::ToWide(item.title);
+            DrawTextW(d->hDC, title.c_str(), -1, &r, DT_VCENTER|DT_SINGLELINE|DT_END_ELLIPSIS|DT_NOPREFIX);
+            if (saved) RestoreDC(d->hDC, saved);
+            return TRUE;
+        }
         case WM_SIZE:
+            UpdateWindowShape();
             LayoutControls();
             return 0;
 
         case WM_DPICHANGED: {
             auto* suggested = reinterpret_cast<const RECT*>(lp);
-            if (suggested) {
+            if (suggested && !placing_wake_window_) {
                 SetWindowPos(hwnd_, nullptr,
                              suggested->left, suggested->top,
                              suggested->right - suggested->left,
                              suggested->bottom - suggested->top,
-                             SWP_NOZORDER | SWP_NOACTIVATE);
+                             SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOCOPYBITS);
             }
             ApplyTheme();
+            UpdateWindowShape();
             LayoutControls();
             return 0;
         }
@@ -1981,25 +2182,24 @@ LRESULT MainWindow::HandleMessage(UINT msg, WPARAM wp, LPARAM lp) {
                     if (!visible_) ShowAndFocus();
                     StartNewConversation();
                     return 0;
-                case kIdBtnSettingsCmd:
                 case platform::TrayIcon::kCmdSettings:
                     if (!visible_) ShowAndFocus();
                     OpenSettings();
                     return 0;
-                case kIdSidebarList:
-                    if (code == LBN_SELCHANGE) {
-                        int sel = static_cast<int>(SendMessageW(hwnd_sidebar_list_, LB_GETCURSEL, 0, 0));
-                        if (sel >= 0 && sel < static_cast<int>(history_items_.size())) {
-                            LoadConversation(history_items_[sel].id);
-                        }
+                case kIdInputEdit:
+                    if (code == EN_CHANGE) {
+                        capture_state_.CancelSend();
+                        InvalidateRect(hwnd_input_, nullptr, TRUE);
+                        UpdateButtonStates();
                     }
+                    return 0;
+                case kIdSidebarList:
+                    if (code == kHistoryOpenClick && sidebar_open_) OpenSelectedConversation();
                     return 0;
                 case kIdSidebarSearch:
                     if (code == EN_CHANGE) {
-                        int len = GetWindowTextLengthW(hwnd_sidebar_search_);
-                        std::wstring wq(static_cast<size_t>(len), L'\0');
-                        if (len > 0) GetWindowTextW(hwnd_sidebar_search_, wq.data(), len + 1);
-                        RefreshHistoryList(utf8::FromWide(wq));
+                        InvalidateRect(hwnd_sidebar_search_, nullptr, TRUE);
+                        if (sidebar_open_ && !SetTimer(hwnd_, kTimerSearch, 160, nullptr)) RefreshHistoryList();
                     }
                     return 0;
                 case platform::TrayIcon::kCmdShowHide:
@@ -2015,8 +2215,8 @@ LRESULT MainWindow::HandleMessage(UINT msg, WPARAM wp, LPARAM lp) {
         case kMsgStreamTick:
             if (visible_) {
                 if (!stream_timer_active_) {
-                    SetTimer(hwnd_, kTimerStreamRepaint, 33, nullptr);
-                    stream_timer_active_ = true;
+                    stream_timer_active_ = SetTimer(hwnd_, kTimerStreamRepaint, 33, nullptr) != 0;
+                    if (!stream_timer_active_) FlushPendingStreamDeltas();
                 }
             } else {
                 FlushPendingStreamDeltas();
@@ -2024,6 +2224,11 @@ LRESULT MainWindow::HandleMessage(UINT msg, WPARAM wp, LPARAM lp) {
             return 0;
 
         case WM_TIMER:
+            if (wp == kTimerSearch) {
+                KillTimer(hwnd_, kTimerSearch);
+                if (sidebar_open_) RefreshHistoryList();
+                return 0;
+            }
             if (wp == kTimerStreamRepaint) {
                 KillTimer(hwnd_, kTimerStreamRepaint);
                 stream_timer_active_ = false;
@@ -2064,13 +2269,12 @@ LRESULT MainWindow::HandleMessage(UINT msg, WPARAM wp, LPARAM lp) {
                 } else {
                     m.status = MessageStatus::Complete;
                 }
-                db_.UpdateMessage(m);
+                if (!db_.UpdateMessage(m)) notice_ = L"回答未保存";
             }
 
             UpdateButtonStates();
             if (visible_) {
                 InvalidateRect(hwnd_chat_, nullptr, FALSE);
-                if (auto_scroll_) ScrollToBottom();
             }
             return 0;
         }

@@ -1,5 +1,14 @@
 cmake_minimum_required(VERSION 3.22)
-project(FlashAsk VERSION 1.1.8 LANGUAGES C CXX)
+project(FlashAsk VERSION 1.2.6 LANGUAGES C CXX)
+
+if(MSVC)
+    # Prefer code size in the portable build, without conflicting /O flags.
+    foreach(lang C CXX)
+        string(REPLACE "/O2" "/O1" CMAKE_${lang}_FLAGS_RELEASE "${CMAKE_${lang}_FLAGS_RELEASE}")
+    endforeach()
+    set(CMAKE_MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")
+    add_compile_options($<$<COMPILE_LANGUAGE:CXX>:/utf-8>)
+endif()
 
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -19,7 +28,7 @@ target_compile_definitions(sqlite3_static PRIVATE
     SQLITE_USE_ALLOCA
 )
 if(MSVC)
-    target_compile_options(sqlite3_static PRIVATE /O1 /W0)
+    target_compile_options(sqlite3_static PRIVATE /W0)
 else()
     target_compile_options(sqlite3_static PRIVATE -Os -w)
 endif()
@@ -56,8 +65,8 @@ endif()
 
 # --- Windows Native GUI Executable ---
 if(WIN32)
-    add_executable(FlashAsk WIN32
-        src/main.cpp
+    set_property(SOURCE assets/app.rc PROPERTY OBJECT_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/assets/app.ico;${CMAKE_CURRENT_SOURCE_DIR}/assets/app.manifest")
+    add_library(flashask_desktop STATIC
         src/platform/tray.cpp
         src/platform/autostart.cpp
         src/platform/window_focus.cpp
@@ -65,9 +74,10 @@ if(WIN32)
         src/render/d2d_renderer.cpp
         src/ui/settings_dialog.cpp
         src/ui/main_window.cpp
-        assets/app.rc
     )
-    target_link_libraries(FlashAsk PRIVATE
+    add_executable(FlashAsk WIN32 src/main.cpp assets/app.rc)
+    target_link_libraries(FlashAsk PRIVATE flashask_desktop)
+    target_link_libraries(flashask_desktop PUBLIC
         flashask_core
         d2d1
         dwrite
@@ -86,10 +96,12 @@ if(WIN32)
     )
 
     if(MSVC)
-        target_compile_options(FlashAsk PRIVATE /W4 /utf-8 /O1 /GL)
-        target_link_options(FlashAsk PRIVATE /LTCG /OPT:REF /OPT:ICF /SUBSYSTEM:WINDOWS)
+        target_compile_options(flashask_desktop PRIVATE /W4)
+        target_compile_options(FlashAsk PRIVATE /W4)
+        target_link_options(FlashAsk PRIVATE /MANIFEST:NO /SUBSYSTEM:WINDOWS)
     else()
         # MinGW-w64: statically link libgcc/libstdc++/winpthread for single-EXE portable release!
+        target_compile_options(flashask_desktop PRIVATE -Os -Wall -Wextra -ffunction-sections -fdata-sections)
         target_compile_options(FlashAsk PRIVATE -Os -Wall -Wextra -ffunction-sections -fdata-sections)
         target_link_options(FlashAsk PRIVATE
             -municode
@@ -108,7 +120,16 @@ if(FLASHASK_BUILD_TESTS)
     add_executable(flashask_tests tests/unit_tests.cpp)
     target_link_libraries(flashask_tests PRIVATE flashask_core)
     if(WIN32)
-        target_link_libraries(flashask_tests PRIVATE advapi32 ole32 oleaut32 windowscodecs gdi32 user32)
+        add_executable(flashask_ui_tests tests/windows_ui_tests.cpp assets/app.rc)
+        target_link_libraries(flashask_ui_tests PRIVATE flashask_desktop)
+        if(MSVC)
+            target_link_options(flashask_ui_tests PRIVATE /MANIFEST:NO)
+        else()
+            target_link_options(flashask_ui_tests PRIVATE -static)
+        endif()
+        add_test(NAME flashask_windows_ui COMMAND flashask_ui_tests)
+        set_tests_properties(flashask_windows_ui PROPERTIES TIMEOUT 30)
+        target_link_libraries(flashask_tests PRIVATE advapi32 ole32 oleaut32 windowscodecs gdi32 user32 shell32)
         if(NOT MSVC)
             target_link_options(flashask_tests PRIVATE -static-libgcc -static-libstdc++ -static)
         endif()

@@ -15,6 +15,14 @@ namespace flashask::render {
 
 namespace {
 
+constexpr float kThinkingWidth = 76.0f;
+
+D2D1_RECT_F AtMessageTop(D2D1_RECT_F rect, float top) {
+    rect.top += top;
+    rect.bottom += top;
+    return rect;
+}
+
 size_t HashString(const std::string& s) {
     return std::hash<std::string>{}(s);
 }
@@ -156,12 +164,14 @@ void ChatRenderer::ReleaseDeviceResources() {
     brush_chip_text_.Reset();
     brush_danger_.Reset();
     brush_selection_.Reset();
-    rt_.Reset();
-    cache_.clear();
+    rt_ = nullptr;
+    window_target_.Reset();
+    InvalidateLayout();
 }
 
 void ChatRenderer::InvalidateLayout() {
     cache_.clear();
+    hit_targets_.clear();
     ClearSelection();
 }
 
@@ -204,10 +214,15 @@ bool ChatRenderer::EnsureDeviceResources(HWND hwnd) {
     HRESULT hr = d2d_factory_->CreateHwndRenderTarget(
         rt_props,
         D2D1::HwndRenderTargetProperties(hwnd, sz),
-        rt_.Put());
-    if (FAILED(hr) || !rt_) return false;
+        window_target_.Put());
+    if (FAILED(hr) || !window_target_) return false;
+    BindTarget(window_target_.Get());
+    return true;
+}
 
-    rt_->SetTextAntialiasMode(D2D1_TEXT_ANTIALIAS_MODE_CLEARTYPE);
+void ChatRenderer::BindTarget(ID2D1RenderTarget* target) {
+    rt_ = target;
+    rt_->SetTextAntialiasMode(D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE);
     rt_->SetAntialiasMode(D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
 
     rt_->CreateSolidColorBrush(ui::ToD2DColor(palette_.text_primary), brush_text_.Put());
@@ -223,18 +238,17 @@ bool ChatRenderer::EnsureDeviceResources(HWND hwnd) {
     rt_->CreateSolidColorBrush(ui::ToD2DColor(palette_.danger), brush_danger_.Put());
     { D2D1_COLOR_F sc = ui::ToD2DColor(palette_.accent); sc.a = 0.34f;
       rt_->CreateSolidColorBrush(sc, brush_selection_.Put()); }
-    return true;
 }
 
-void ChatRenderer::Resize(HWND hwnd, UINT width_px, UINT height_px, float dpi_scale) {
+void ChatRenderer::Resize(HWND, UINT width_px, UINT height_px, float dpi_scale) {
     dpi_scale_ = dpi_scale > 0.1f ? dpi_scale : 1.0f;
     viewport_w_ = static_cast<float>(width_px) / dpi_scale_;
     viewport_h_ = static_cast<float>(height_px) / dpi_scale_;
-    if (rt_) {
-        rt_->SetDpi(96.0f * dpi_scale_, 96.0f * dpi_scale_);
-        rt_->Resize(D2D1::SizeU(std::max<UINT>(1, width_px), std::max<UINT>(1, height_px)));
-    } else if (hwnd && width_px > 0 && height_px > 0) {
-        EnsureDeviceResources(hwnd);
+    if (window_target_) {
+        window_target_->SetDpi(96.0f * dpi_scale_, 96.0f * dpi_scale_);
+        const auto current = window_target_->GetPixelSize();
+        if (current.width != width_px || current.height != height_px)
+            window_target_->Resize(D2D1::SizeU(std::max<UINT>(1, width_px), std::max<UINT>(1, height_px)));
     }
 }
 
@@ -779,24 +793,6 @@ void ChatRenderer::DrawMathBox(const MeasuredMathBox& box, float x, float baseli
 // Chat Viewport Layout & Rendering
 // ---------------------------------------------------------------------------
 
-void ChatRenderer::DrawEmptyState(float width, float height) {
-    if (!fmt_body_ || !fmt_small_) return;
-    std::wstring title = L"有什么可以帮您？";
-    std::wstring sub = L"Enter 发送 · Shift+Enter 换行 · 唤醒自动截屏 · Esc 隐藏";
-
-    float cy = std::max(24.0f, height * 0.38f);
-    D2D1_RECT_F r1 = D2D1::RectF(24.0f, cy, width - 24.0f, cy + 32.0f);
-    D2D1_RECT_F r2 = D2D1::RectF(24.0f, cy + 34.0f, width - 24.0f, cy + 60.0f);
-
-    fmt_heading1_->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER);
-    fmt_small_->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER);
-    rt_->DrawText(title.c_str(), static_cast<UINT32>(title.size()), fmt_heading1_.Get(), r1, brush_text_.Get());
-    rt_->DrawText(sub.c_str(), static_cast<UINT32>(sub.size()), fmt_small_.Get(), r2, brush_secondary_.Get());
-    fmt_heading1_->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_LEADING);
-    fmt_small_->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_LEADING);
-}
-
-
 platform::ComPtr<ID2D1Bitmap> ChatRenderer::CreateThumbnailFromBase64(
     std::string_view b64, UINT max_w, UINT max_h) {
     platform::ComPtr<ID2D1Bitmap> out;
@@ -836,10 +832,11 @@ platform::ComPtr<ID2D1Bitmap> ChatRenderer::CreateThumbnailFromBase64(
     IWICBitmapSource* source = frame.Get();
     platform::ComPtr<IWICBitmapScaler> scaler;
     if (dst_w != src_w || dst_h != src_h) {
-        if (SUCCEEDED(factory->CreateBitmapScaler(scaler.Put())) && scaler &&
-            SUCCEEDED(scaler->Initialize(frame.Get(), dst_w, dst_h, WICBitmapInterpolationModeFant))) {
-            source = scaler.Get();
+        if (FAILED(factory->CreateBitmapScaler(scaler.Put())) || !scaler ||
+            FAILED(scaler->Initialize(frame.Get(), dst_w, dst_h, WICBitmapInterpolationModeFant))) {
+            return out;
         }
+        source = scaler.Get();
     }
 
     platform::ComPtr<IWICFormatConverter> conv;
@@ -855,7 +852,7 @@ platform::ComPtr<ID2D1Bitmap> ChatRenderer::CreateThumbnailFromBase64(
 }
 
 float ChatRenderer::MeasureAndLayoutMessage(size_t index, const Message& msg, float width,
-                                            float top_y, std::vector<HitTarget>& targets) {
+                                            float top_y, std::vector<HitTarget>& targets, bool can_regenerate) {
     constexpr float kPadX = 18.0f;
     float content_w = std::max(160.0f, width - kPadX * 2.0f);
     size_t chash = HashString(msg.content);
@@ -866,14 +863,19 @@ float ChatRenderer::MeasureAndLayoutMessage(size_t index, const Message& msg, fl
     }
     auto& entry = cache_[index];
     bool need_rebuild = (entry.msg_id != msg.id) ||
+                        entry.status != msg.status ||
+                        entry.has_citations != !msg.citations.empty() ||
+                        (msg.role == MessageRole::User && entry.thumbnails.size() != msg.images.size()) ||
                         (entry.content_hash != chash) ||
                         (entry.reasoning_hash != rhash) ||
                         (entry.thinking_expanded != msg.thinking_expanded) ||
-                        (std::fabs(entry.cached_width - content_w) > 1.0f);
+                        entry.cached_width != content_w;
 
     if (need_rebuild) {
         entry = MessageLayoutCache{};
         entry.msg_id = msg.id;
+        entry.status = msg.status;
+        entry.has_citations = !msg.citations.empty();
         entry.content_hash = chash;
         entry.reasoning_hash = rhash;
         entry.thinking_expanded = msg.thinking_expanded;
@@ -882,37 +884,45 @@ float ChatRenderer::MeasureAndLayoutMessage(size_t index, const Message& msg, fl
         float y = 0.0f;
 
         if (msg.role == MessageRole::User) {
-            float bubble_max_w = std::min(content_w * 0.82f, 520.0f);
-            std::wstring wtext = utf8::ToWide(msg.content.empty() ? "[截图提问]" : msg.content);
-            CachedBlockLayout blk;
-            blk.type = BlockType::Paragraph;
-            blk.top_offset = 10.0f;
-            blk.plain_wtext = wtext;
-            dwrite_factory_->CreateTextLayout(
-                wtext.c_str(), static_cast<UINT32>(wtext.size()),
-                fmt_body_.Get(), bubble_max_w - 28.0f, 10000.0f, blk.text_layout.Put());
-            DWRITE_TEXT_METRICS m{};
-            if (blk.text_layout) blk.text_layout->GetMetrics(&m);
-            blk.height = std::max(20.0f, m.height);
-
-            float bw = std::min(content_w, m.widthIncludingTrailingWhitespace + 28.0f);
-            float bh = blk.height + 18.0f;
-            if (!msg.images.empty()) {
-                size_t n = msg.images.size();
-                size_t cols = std::min<size_t>(n, 4);
-                size_t rows = (n + 3) / 4;
-                float grid_w = (n == 1)
-                    ? 174.0f
-                    : (28.0f + static_cast<float>(cols) * 56.0f + static_cast<float>(cols - 1) * 6.0f);
-                bw = std::max(bw, grid_w);
-                bw = std::min(bw, content_w);
-                bh += 8.0f + static_cast<float>(rows) * 32.0f + static_cast<float>(rows - 1) * 6.0f;
+            // A right-aligned attachment strip, independent of the width of the text.
+            const size_t count = msg.images.size();
+            if (count) {
+                constexpr float gap = 8.0f;
+                float h = std::clamp((content_w + gap) / static_cast<float>(count) - gap, 1.0f, 76.0f);
+                float w = h;
+                if (count == 1) {
+                    const auto& image = msg.images.front();
+                    float aspect = image.width > 0 && image.height > 0
+                        ? static_cast<float>(image.width) / image.height : 16.0f / 9.0f;
+                    w = h * std::clamp(aspect, 0.75f, 2.0f);
+                }
+                entry.thumbnails.resize(count);
+                for (size_t i = 0; i < count; ++i) {
+                    float right = width - kPadX - (count - 1 - i) * (w + gap);
+                    entry.thumbnails[i].rect = {right - w, y, right, y + h};
+                }
+                y += h;
+                if (!msg.content.empty()) y += gap;
             }
-            entry.user_bubble_w = bw;
-            entry.user_bubble_h = bh;
-            y = bh + 6.0f;
-            entry.blocks.push_back(std::move(blk));
-            entry.total_height = y;
+            if (!msg.content.empty()) {
+                float max_width = std::min(content_w * 0.82f, 520.0f);
+                CachedBlockLayout blk;
+                blk.type = BlockType::Paragraph;
+                blk.top_offset = y + 9.0f;
+                blk.plain_wtext = utf8::ToWide(msg.content);
+                dwrite_factory_->CreateTextLayout(
+                    blk.plain_wtext.c_str(), static_cast<UINT32>(blk.plain_wtext.size()),
+                    fmt_body_.Get(), max_width - 28.0f, 10000.0f, blk.text_layout.Put());
+                DWRITE_TEXT_METRICS m{};
+                if (blk.text_layout) blk.text_layout->GetMetrics(&m);
+                blk.height = std::max(20.0f, m.height);
+                float right = width - kPadX;
+                float bw = std::min(content_w, m.widthIncludingTrailingWhitespace + 28.0f);
+                entry.user_bubble = {right - bw, y, right, y + blk.height + 18.0f};
+                y = entry.user_bubble.bottom;
+                entry.blocks.push_back(std::move(blk));
+            }
+            entry.total_height = y + 6.0f;
         } else {
             // Optional collapsible thinking block
             if (!msg.reasoning_content.empty()) {
@@ -941,7 +951,6 @@ float ChatRenderer::MeasureAndLayoutMessage(size_t index, const Message& msg, fl
                 cblk.language = b.language;
                 cblk.raw_text = b.raw_text;
                 cblk.table_rows = b.table_rows;
-                cblk.spans = b.spans;
 
                 if (b.type == BlockType::CodeBlock) {
                     std::wstring wcode = utf8::ToWide(b.raw_text);
@@ -995,6 +1004,8 @@ float ChatRenderer::MeasureAndLayoutMessage(size_t index, const Message& msg, fl
                         UINT32 len = static_cast<UINT32>(w.size());
                         if (len > 0 && sp.type != InlineSpanType::Text) {
                             styles.push_back({DWRITE_TEXT_RANGE{start, len}, sp.type});
+                            if (sp.type == InlineSpanType::Link && !sp.url.empty())
+                                cblk.links.emplace_back(DWRITE_TEXT_RANGE{start, len}, sp.url);
                         }
                     }
 
@@ -1056,33 +1067,9 @@ float ChatRenderer::MeasureAndLayoutMessage(size_t index, const Message& msg, fl
 
     // Register interactive hit targets in document coordinates
     if (msg.role == MessageRole::User) {
-        if (!msg.images.empty() && !entry.blocks.empty()) {
-            float bw = entry.user_bubble_w;
-            float bx = width - kPadX - bw;
-            float base_y = top_y + 11.0f + entry.blocks[0].height + 8.0f;
-            if (msg.images.size() == 1) {
-                targets.push_back(HitTarget{
-                    D2D1::RectF(bx + 12.0f, base_y, bx + bw - 12.0f, base_y + 32.0f),
-                    HitActionType::OpenImage,
-                    index,
-                    {},
-                    0
-                });
-            } else {
-                for (size_t k = 0; k < msg.images.size(); ++k) {
-                    size_t row = k / 4;
-                    size_t col = k % 4;
-                    float tx = bx + 14.0f + static_cast<float>(col) * 62.0f;
-                    float ty = base_y + static_cast<float>(row) * 38.0f;
-                    targets.push_back(HitTarget{
-                        D2D1::RectF(tx, ty, tx + 56.0f, ty + 32.0f),
-                        HitActionType::OpenImage,
-                        index,
-                        {},
-                        k
-                    });
-                }
-            }
+        for (size_t i = 0; i < entry.thumbnails.size(); ++i) {
+            targets.push_back({AtMessageTop(entry.thumbnails[i].rect, top_y),
+                               HitActionType::OpenImage, index, {}, i});
         }
         return entry.total_height;
     }
@@ -1090,7 +1077,7 @@ float ChatRenderer::MeasureAndLayoutMessage(size_t index, const Message& msg, fl
     if (msg.role == MessageRole::Assistant) {
         if (!msg.reasoning_content.empty()) {
             targets.push_back({
-                D2D1::RectF(kPadX, top_y, kPadX + 160.0f, top_y + entry.thinking_header_h),
+                D2D1::RectF(kPadX, top_y, kPadX + kThinkingWidth, top_y + entry.thinking_header_h),
                 HitActionType::ToggleThinking,
                 index,
                 {}
@@ -1106,16 +1093,18 @@ float ChatRenderer::MeasureAndLayoutMessage(size_t index, const Message& msg, fl
                     blk.raw_text
                 });
             }
-            for (const auto& sp : blk.spans) {
-                if (sp.type == InlineSpanType::Link && !sp.url.empty()) {
-                    targets.push_back({
-                        D2D1::RectF(kPadX, by, width - kPadX, by + blk.height),
-                        HitActionType::OpenUrl,
-                        index,
-                        sp.url
-                    });
-                    break;
-                }
+            if (!blk.text_layout) continue;
+            for (const auto& [range, url] : blk.links) {
+                float x = kPadX + (blk.type == BlockType::BlockQuote ? 12.f : 0.f);
+                UINT32 count = 0;
+                blk.text_layout->HitTestTextRange(range.startPosition, range.length, x, by, nullptr, 0, &count);
+                if (!count) continue;
+                std::vector<DWRITE_HIT_TEST_METRICS> boxes(count);
+                if (FAILED(blk.text_layout->HitTestTextRange(range.startPosition, range.length, x, by,
+                                                           boxes.data(), count, &count))) continue;
+                for (const auto& box : boxes)
+                    targets.push_back({{box.left, box.top, box.left+box.width, box.top+box.height},
+                                       HitActionType::OpenUrl, index, url});
             }
         }
         if (!msg.citations.empty()) {
@@ -1134,13 +1123,13 @@ float ChatRenderer::MeasureAndLayoutMessage(size_t index, const Message& msg, fl
             }
         }
         float fy = top_y + entry.total_height - 22.0f;
-        targets.push_back({
+        if (!msg.content.empty()) targets.push_back({
             D2D1::RectF(kPadX, fy, kPadX + 44.0f, fy + 18.0f),
             HitActionType::CopyMessage,
             index,
             msg.content
         });
-        targets.push_back({
+        if (can_regenerate) targets.push_back({
             D2D1::RectF(kPadX + 52.0f, fy, kPadX + 112.0f, fy + 18.0f),
             HitActionType::Regenerate,
             index,
@@ -1157,74 +1146,67 @@ void ChatRenderer::DrawMessage(size_t index, const Message& msg, float width, fl
     auto& entry = cache_[index];
 
     if (msg.role == MessageRole::User) {
-        if (entry.blocks.empty() || !entry.blocks[0].text_layout) return;
-        float bw = entry.user_bubble_w;
-        float bh = entry.user_bubble_h;
-        float bx = width - kPadX - bw;
-
-        D2D1_ROUNDED_RECT rrect = D2D1::RoundedRect(
-            D2D1::RectF(bx, top_y + 2.0f, bx + bw, top_y + 2.0f + bh), 14.0f, 14.0f);
-        rt_->FillRoundedRectangle(rrect, brush_user_bg_.Get());
-        DrawSelectionHighlight(index, 0, entry.blocks[0].text_layout.Get(),
-                               static_cast<UINT32>(entry.blocks[0].plain_wtext.size()),
-                               bx + 14.0f, top_y + 11.0f);
-        rt_->DrawTextLayout(D2D1::Point2F(bx + 14.0f, top_y + 11.0f),
-                            entry.blocks[0].text_layout.Get(), brush_text_.Get(),
-                            D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT);
-
-        if (!msg.images.empty()) {
-            if (entry.thumb_bitmaps.size() != msg.images.size()) {
-                entry.thumb_bitmaps.resize(msg.images.size());
-                entry.thumb_attempted.assign(msg.images.size(), false);
-            }
-            float base_y = top_y + 11.0f + entry.blocks[0].height + 8.0f;
-            for (size_t k = 0; k < msg.images.size(); ++k) {
-                if (!entry.thumb_bitmaps[k] && !entry.thumb_attempted[k]) {
-                    entry.thumb_attempted[k] = true;
-                    entry.thumb_bitmaps[k] = CreateThumbnailFromBase64(msg.images[k].base64_data, 96, 54);
+        for (size_t k = 0; k < entry.thumbnails.size(); ++k) {
+            auto& thumb = entry.thumbnails[k];
+            auto rect = AtMessageTop(thumb.rect, top_y);
+            const auto tile = D2D1::RoundedRect(rect, 9.0f, 9.0f);
+            if (!thumb.attempted) {
+                thumb.attempted = true;
+                const UINT limit = static_cast<UINT>(std::ceil(152 * std::min(1.5f, dpi_scale_)));
+                auto bitmap = CreateThumbnailFromBase64(msg.images[k].base64_data, limit, limit);
+                if (bitmap && SUCCEEDED(rt_->CreateBitmapBrush(bitmap.Get(), thumb.brush.Put()))) {
+                    // Crop only the preview. The photo opens at its original aspect ratio.
+                    auto size = bitmap->GetSize();
+                    float scale = std::max((rect.right - rect.left) / size.width,
+                                           (rect.bottom - rect.top) / size.height);
+                    thumb.transform = D2D1::Matrix3x2F::Scale(scale, scale);
+                    thumb.transform._31 = (rect.left + rect.right - size.width * scale) * 0.5f;
+                    thumb.transform._32 = (thumb.rect.top + thumb.rect.bottom - size.height * scale) * 0.5f;
                 }
-                size_t row = k / 4;
-                size_t col = k % 4;
-                float tx = bx + 14.0f + static_cast<float>(col) * 62.0f;
-                float ty = base_y + static_cast<float>(row) * 38.0f;
-                D2D1_RECT_F trect = D2D1::RectF(tx, ty, tx + 56.0f, ty + 32.0f);
-                if (entry.thumb_bitmaps[k]) {
-                    rt_->DrawBitmap(entry.thumb_bitmaps[k].Get(), trect, 1.0f,
-                                    D2D1_BITMAP_INTERPOLATION_MODE_LINEAR);
-                } else {
-                    rt_->FillRoundedRectangle(D2D1::RoundedRect(trect, 5.0f, 5.0f), brush_code_bg_.Get());
-                }
-                rt_->DrawRoundedRectangle(D2D1::RoundedRect(trect, 5.0f, 5.0f), brush_border_.Get(), 1.0f);
             }
-            if (msg.images.size() == 1) {
-                std::wstring hint = L"点击查看截图";
-                rt_->DrawText(hint.c_str(), static_cast<UINT32>(hint.size()), fmt_small_.Get(),
-                              D2D1::RectF(bx + 78.0f, base_y + 8.0f, bx + bw - 12.0f, base_y + 26.0f),
-                              brush_secondary_.Get(), D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT);
+            if (thumb.brush) {
+                auto transform = thumb.transform;
+                transform._32 += top_y;
+                thumb.brush->SetTransform(transform);
+                rt_->FillRoundedRectangle(tile, thumb.brush.Get());
+            } else {
+                rt_->FillRoundedRectangle(tile, brush_code_bg_.Get());
             }
+            rt_->DrawRoundedRectangle(tile, brush_border_.Get(), 1.0f);
         }
+
+        if (entry.blocks.empty() || !entry.blocks.front().text_layout) return;
+        const auto& text = entry.blocks.front();
+        const auto bubble = AtMessageTop(entry.user_bubble, top_y);
+        rt_->FillRoundedRectangle(D2D1::RoundedRect(bubble, 16.0f, 16.0f), brush_user_bg_.Get());
+        const auto origin = D2D1::Point2F(bubble.left + 14.0f, top_y + text.top_offset);
+        DrawSelectionHighlight(index, 0, text.text_layout.Get(),
+                               static_cast<UINT32>(text.plain_wtext.size()), origin.x, origin.y);
+        rt_->DrawTextLayout(origin, text.text_layout.Get(), brush_text_.Get(),
+                            D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT);
         return;
     }
 
-    // Assistant message: optional thinking block
     if (!msg.reasoning_content.empty()) {
-        D2D1_ROUNDED_RECT hrect = D2D1::RoundedRect(
-            D2D1::RectF(kPadX, top_y, kPadX + 150.0f, top_y + 24.0f), 8.0f, 8.0f);
-        rt_->FillRoundedRectangle(hrect, brush_thinking_bg_.Get());
-        rt_->DrawRoundedRectangle(hrect, brush_border_.Get(), 1.0f);
-        std::wstring label = msg.thinking_expanded ? L"▾ 深度思考（点击收起）" : L"▸ 深度思考（点击展开）";
-        rt_->DrawText(label.c_str(), static_cast<UINT32>(label.size()), fmt_small_.Get(),
-                      D2D1::RectF(kPadX + 8.0f, top_y + 4.0f, kPadX + 150.0f, top_y + 22.0f),
+        rt_->DrawText(L"深度思考", 4, fmt_small_.Get(),
+                      {kPadX, top_y + 4, kPadX + kThinkingWidth, top_y + 24},
                       brush_thinking_text_.Get());
+        const float x = kPadX + 59, y = top_y + 13;
+        auto stroke = [&](float ax, float ay, float bx, float by) {
+            rt_->DrawLine({x + ax, y + ay}, {x + bx, y + by}, brush_thinking_text_.Get(), 1.4f);
+        };
+        if (msg.thinking_expanded) {
+            stroke(-4, -2, 0, 2);
+            stroke(0, 2, 4, -2);
+        } else {
+            stroke(-2, -4, 2, 0);
+            stroke(2, 0, -2, 4);
+        }
 
         if (msg.thinking_expanded && entry.thinking_layout) {
             float ty = top_y + entry.thinking_header_h + 2.0f;
-            D2D1_ROUNDED_RECT trect = D2D1::RoundedRect(
-                D2D1::RectF(kPadX, ty, width - kPadX, ty + entry.thinking_body_h - 4.0f), 8.0f, 8.0f);
-            rt_->FillRoundedRectangle(trect, brush_thinking_bg_.Get());
-            rt_->FillRoundedRectangle(
-                D2D1::RoundedRect(D2D1::RectF(kPadX, ty + 2.0f, kPadX + 3.0f, trect.rect.bottom - 2.0f), 1.5f, 1.5f),
-                brush_border_.Get());
+            rt_->DrawLine({kPadX + 1, ty + 2}, {kPadX + 1, ty + entry.thinking_body_h - 6},
+                          brush_border_.Get(), 2.0f);
             DrawSelectionHighlight(index, -2, entry.thinking_layout.Get(),
                                    static_cast<UINT32>(entry.thinking_wtext.size()),
                                    kPadX + 12.0f, ty + 6.0f);
@@ -1335,10 +1317,10 @@ void ChatRenderer::DrawMessage(size_t index, const Message& msg, float width, fl
 
     // Error banner if failed
     if (msg.status == MessageStatus::Error && !msg.error_message.empty()) {
-        float ey = top_y + entry.total_height - 52.0f;
+        float ey = top_y + entry.total_height - 52.0f - (msg.citations.empty() ? 0.f : 30.f);
         std::wstring werr = utf8::ToWide("错误：" + msg.error_message);
         rt_->DrawText(werr.c_str(), static_cast<UINT32>(werr.size()), fmt_small_.Get(),
-                      D2D1::RectF(kPadX, ey, width - kPadX, ey + 24.0f), brush_danger_.Get());
+                      D2D1::RectF(kPadX, ey, width - kPadX, ey + 24.0f), brush_danger_.Get(), D2D1_DRAW_TEXT_OPTIONS_CLIP);
     }
 
     // Web search citation chips
@@ -1362,7 +1344,7 @@ void ChatRenderer::DrawMessage(size_t index, const Message& msg, float width, fl
 
     // Footer: Copy, Regenerate, and Token usage
     float fy = top_y + entry.total_height - 22.0f;
-    std::wstring copy_txt = L"复制";
+    std::wstring copy_txt = !msg.content.empty() ? L"复制" : msg.status == MessageStatus::Aborted ? L"已停止" : L"";
     rt_->DrawText(copy_txt.c_str(), static_cast<UINT32>(copy_txt.size()), fmt_small_.Get(),
                   D2D1::RectF(kPadX, fy, kPadX + 44.0f, fy + 18.0f), brush_secondary_.Get());
 
@@ -1372,7 +1354,9 @@ void ChatRenderer::DrawMessage(size_t index, const Message& msg, float width, fl
                       D2D1::RectF(kPadX + 52.0f, fy, kPadX + 114.0f, fy + 18.0f), brush_secondary_.Get());
     }
 
-    if (msg.usage.total_tokens > 0) {
+    if (msg.status == MessageStatus::Aborted && !msg.content.empty()) {
+        rt_->DrawText(L"已停止", 3, fmt_small_.Get(), {kPadX+128,fy,width-kPadX,fy+18}, brush_secondary_.Get());
+    } else if (msg.usage.total_tokens > 0) {
         std::wstring tok = std::to_wstring(msg.usage.total_tokens) + L" tokens";
         fmt_small_->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_TRAILING);
         rt_->DrawText(tok.c_str(), static_cast<UINT32>(tok.size()), fmt_small_.Get(),
@@ -1387,18 +1371,19 @@ void ChatRenderer::DrawMessage(size_t index, const Message& msg, float width, fl
     }
 }
 
-void ChatRenderer::Render(HWND hwnd,
+bool ChatRenderer::Render(HWND hwnd,
                           const std::vector<Message>& messages,
                           bool is_streaming,
                           float& io_scroll_y,
                           float& out_total_height,
-                          int scroll_to_msg_index) {
-    if (!EnsureDeviceResources(hwnd)) return;
+                          int scroll_to_msg_index, bool follow_tail) {
+    if (!EnsureDeviceResources(hwnd)) return false;
 
     hit_targets_.clear();
     float cur_y = 14.0f;
     for (size_t i = 0; i < messages.size(); ++i) {
-        float h = MeasureAndLayoutMessage(i, messages[i], viewport_w_, cur_y, hit_targets_);
+        float h = MeasureAndLayoutMessage(i, messages[i], viewport_w_, cur_y, hit_targets_,
+                                           !is_streaming && i+1 == messages.size());
         cur_y += h + 14.0f;
     }
     // Keep bottom breathing room for the latest Q&A turn (like official clients) so a newly asked
@@ -1419,22 +1404,31 @@ void ChatRenderer::Render(HWND hwnd,
         io_scroll_y = std::clamp(target, 0.0f, max_scroll);
     } else {
         float max_scroll = std::max(0.0f, out_total_height - viewport_h_);
-        io_scroll_y = std::clamp(io_scroll_y, 0.0f, max_scroll);
+        io_scroll_y = follow_tail ? max_scroll : std::clamp(io_scroll_y, 0.0f, max_scroll);
     }
     float scroll_y = io_scroll_y;
 
     rt_->BeginDraw();
     rt_->Clear(ui::ToD2DColor(palette_.bg_window));
 
-    if (messages.empty()) {
-        DrawEmptyState(viewport_w_, viewport_h_);
-    } else {
+    if (!messages.empty()) {
         rt_->SetTransform(D2D1::Matrix3x2F::Translation(0.0f, -scroll_y));
 
         for (size_t i = 0; i < messages.size(); ++i) {
-            const auto& entry = cache_[i];
-            if (entry.top_y + entry.total_height < scroll_y - 32.0f) continue;
-            if (entry.top_y > scroll_y + viewport_h_ + 32.0f) break;
+            auto& entry = cache_[i];
+            // Keep nearby previews for reverse scrolling, but don't retain every decoded
+            // image ever visited. Image bytes and text layout stay available.
+            if (!entry.thumbnails.empty() &&
+                (entry.top_y + entry.total_height < scroll_y - 2 * viewport_h_ ||
+                 entry.top_y > scroll_y + 3 * viewport_h_)) {
+                for (auto& thumb : entry.thumbnails) {
+                    if (!thumb.brush) continue;
+                    thumb.brush.Reset();
+                    thumb.attempted = false;
+                }
+            }
+            if (entry.top_y + entry.total_height < scroll_y - 32.0f ||
+                entry.top_y > scroll_y + viewport_h_ + 32.0f) continue;
 
             bool is_last = (i + 1 == messages.size());
             DrawMessage(i, messages[i], viewport_w_, entry.top_y, is_last, is_streaming);
@@ -1456,9 +1450,8 @@ void ChatRenderer::Render(HWND hwnd,
     }
 
     HRESULT hr = rt_->EndDraw();
-    if (hr == static_cast<HRESULT>(D2DERR_RECREATE_TARGET)) {
-        ReleaseDeviceResources();
-    }
+    if (FAILED(hr)) ReleaseDeviceResources();
+    return SUCCEEDED(hr);
 }
 
 HitTarget ChatRenderer::HitTest(float dip_x, float dip_y, float scroll_y) const {
@@ -1514,10 +1507,10 @@ ChatRenderer::TextCursor ChatRenderer::HitTestTextPosition(float dip_x, float di
         const auto& entry = cache_[mi];
 
         // 1. User message bubble (single text block)
-        if (entry.user_bubble_w > 0.0f && !entry.blocks.empty() && entry.blocks[0].text_layout) {
-            float bx = viewport_w_ - kPadX - entry.user_bubble_w;
+        if (entry.user_bubble.right > entry.user_bubble.left && !entry.blocks.empty() && entry.blocks[0].text_layout) {
+            float bx = entry.user_bubble.left;
             float dx = bx + 14.0f;
-            float dy = entry.top_y + 11.0f;
+            float dy = entry.top_y + entry.blocks[0].top_offset;
             float h = entry.blocks[0].height;
             float dist = (doc_y < dy) ? (dy - doc_y) : ((doc_y > dy + h) ? (doc_y - (dy + h)) : 0.0f);
             if (!found || dist < best.dist_y) {
@@ -1590,9 +1583,9 @@ bool ChatRenderer::IsPointOverText(float dip_x, float dip_y, float scroll_y) con
             return false;
         };
 
-        if (entry.user_bubble_w > 0.0f && !entry.blocks.empty()) {
-            float bx = viewport_w_ - kPadX - entry.user_bubble_w;
-            if (test_layout(entry.blocks[0].text_layout.Get(), bx + 14.0f, entry.top_y + 11.0f)) return true;
+        if (entry.user_bubble.right > entry.user_bubble.left && !entry.blocks.empty()) {
+            float bx = entry.user_bubble.left;
+            if (test_layout(entry.blocks[0].text_layout.Get(), bx + 14.0f, entry.top_y + entry.blocks[0].top_offset)) return true;
         } else {
             if (entry.thinking_layout &&
                 test_layout(entry.thinking_layout.Get(), kPadX + 12.0f, entry.top_y + entry.thinking_header_h + 8.0f)) {

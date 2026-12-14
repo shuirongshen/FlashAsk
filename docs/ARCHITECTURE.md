@@ -1,40 +1,16 @@
 # Architecture
 
-FlashAsk is a single-process, native C++20 Windows utility built around the principle **AI is one keystroke away**. It avoids browser runtimes (Electron, Chromium, WebView2), scripting runtimes (Node.js, Python), and background services.
+## 1. Windows 主进程
 
-## 1. Technology Choices & Rationale
+`src/main.cpp` 负责单实例、DPI、COM、SQLite 和消息循环。CMake 将跨平台核心与 Windows 桌面代码编成静态库，便于测试与实际应用复用同一份实现。运行时只需要一个 EXE。原生多行 EDIT 负责选区和输入法，Direct2D / DirectWrite 负责外框、按钮和对话。窗口使用一个紧凑输入区、按需显示的阅读区和临时替换它们的历史页。设置仍是原生对话框。
 
-| Layer | Technology | Rationale |
-| :--- | :--- | :--- |
-| Language | C++20 with RAII wrappers | Deterministic lifetime for Win32/WinHTTP/GDI/COM handles, minimal overhead. |
-| Windowing & Input | Native Win32 API + `IMM32` | Zero framework overhead, `RegisterHotKey` wake without keyboard hooks, reliable CJK IME composition checks. |
-| Chat Rendering | Direct2D + DirectWrite | Hardware-accelerated ClearType CJK typography, incremental per-message layout cache, viewport virtualization, and explicit GPU resource release (`ReleaseDeviceResources`) on window hide. |
-| Networking | WinHTTP (worker thread) | Built into Windows, uses OS TLS 1.2/1.3 stack and automatic system proxy, zero bundled OpenSSL/curl binaries, instant request cancellation via handle close. |
-| Storage | Embedded SQLite 3.53.4 (WAL) | Public-domain single-file amalgamation, low-memory 1 MiB page cache cap, schema migrations via `PRAGMA user_version`, paginated loading, and automatic corrupt-file quarantine/recovery. |
-| Security | Windows Credential Manager (`wincred.h`) | OS-encrypted per-user API key storage; zero plaintext config files; `SecureZeroMemory` cleanup after use. |
-| Auto Screen Capture | Pre-show GDI `BitBlt` + Async WIC (`wincodec.h`) | Zero background polling. Captures raw active-monitor `HBITMAP` synchronously **before** showing the window, shows UI immediately, builds a GDI thumbnail, and encodes PNG (or 0.90 JPEG fallback if >3.5 MiB, max edge 1920 px) on a background thread. |
-| JSON | `nlohmann/json` (MIT) | Header-only, strict UTF-8 handling (`error_handler_t::replace`), zero runtime DLLs. |
+## 2. 唤醒、提交与返回
 
-## 2. Auto-Capture-on-Wake Pipeline
-
-```
-Alt+Space (from hidden)
-  ├── Capture previous foreground HWND
-  ├── [if auto_capture_enabled (default ON)]
-  │     └── CaptureRawFullScreen() synchronously BEFORE ShowWindow (never captures self)
-  ├── ShowWindow + SetForegroundWindow + SetFocus(input)  <-- Instant wake, zero encode wait
-  └── BeginAsyncEncodeCapture(raw_hbm)
-        ├── CreateThumbnailBitmap() -> display thumbnail + delete button immediately
-        ├── PendingCaptureState::BeginAsyncCapture() -> monotonic generation replaces old capture
-        └── Worker thread: WIC scale (<=1920px) + PNG/JPEG + Base64 -> PostMessage(kMsgCaptureEncoded)
-              └── If user already pressed Enter while encoding:
-                    PendingCaptureState::RequestSendWaitIfEncoding() deferred the send,
-                    and CompleteAsyncCapture() immediately dispatches text + screenshot together!
-```
-
-- **Toggle OFF**: Persists `auto_capture_enabled = false`, increments generation, discards any in-flight encode, clears thumbnail and pending image immediately.
-- **Toggle ON**: Persists `auto_capture_enabled = true`, briefly hides window, captures raw screen, restores window, and encodes asynchronously.
-- **First-Use Notice**: Persists `capture_notice_shown` after clearly informing the user that enabled auto-capture attaches the screen on wake and uploads it only on explicit send.
+1. `MainWindow::ShowAndFocus` 保存前台窗口，在显示前调用 GDI 捕获一块显示器。定位优先前台窗口，其次鼠标。截图失败不扩大到整个虚拟桌面。
+2. 生成小预览后，`EncodeScreens` 在后台 WIC 编码。桥接对象只排队最新一帧，工作线程无任务即退出。结果按代号回到 UI。等待时改动输入或附件会取消待发送意图。
+3. `SendCurrentInput` 写入本地提问，再创建回答占位。网络线程取得对话快照，在后台构造 JSON 并读取 SSE。UI 只接收对应代号的数据，按 33 ms 单次定时器合并可见窗口的刷新。该间隔不代表实测帧率。
+4. 收起时释放绘制目标和 SQLite 可释放缓存，保留对话及草稿。已启动的流继续，完成时更新 SQLite。停止时撤销代号。退出时中止流，启动时将遗留的生成中记录标成中断。
+5. 消息布局按内容、思考展开状态、宽度、错误状态和是否有引用缓存。绘制跳过屏幕外的消息，测量仍会遍历已加载消息。链接用 DirectWrite 范围命中测试。
 
 ## 3. DeepSeek V4.1 Flash API Integration
 

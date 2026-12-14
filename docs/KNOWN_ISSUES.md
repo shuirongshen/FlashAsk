@@ -1,11 +1,8 @@
-# Known Issues & Current Limitations
+# 当前限制
 
-1. **LaTeX Math Typography Fallback**:
-   - Inline (`$...$`, `\(...\)`) and block (`$$...$$`, `\[...\]`) math expressions are formatted natively into Unicode mathematical typography (Greek letters, operators, relations, superscripts/subscripts, `\frac`, `\sqrt`, `\mathbb`, etc.) rendered via DirectWrite (`Cambria Math`).
-   - Full 2D TeX typesetting (stacked multi-level fractions, multi-row `\begin{matrix}` / `\begin{aligned}` environments, large stretched integrals/brackets) is **not** yet implemented in v1.0 and falls back to clean simplified text layout to avoid bundling a browser engine or TeX runtime.
-2. **Text Selection Inside Chat Viewport**:
-   - The Direct2D chat viewport supports one-click copying of entire AI replies (`复制`) and individual fenced code blocks (`复制代码`), as well as clicking citations and links. Free-form mouse-drag character-range selection across arbitrary Markdown paragraphs is planned for a future update.
-3. **Windows Desktop Runtime Verification Pending**:
-   - Release artifacts in this build were cross-compiled on Debian Linux via MinGW-w64. Live Windows 10/11 desktop checks (global hotkey wake latency P50/P95, Private Working Set after 100x show/hide, multi-monitor DPI scaling, and live Chinese IME composition) must be executed on a Windows host using `test.ps1`.
-4. **Screen Capture Mode**:
-   - By design, waking FlashAsk from hidden (`Alt + Space`) automatically captures the **full active monitor** before showing the window when `附带截屏` is enabled (default ON), with no region-selection overlay or extra shortcut.
+- 一个会话在当前进程内可以持续增长，重新打开历史时只加载最近 200 条消息。历史列表和关键词搜索目前最多显示 50 条。暂无更早消息翻页入口。
+- 关闭自动截图只影响本次自动附件和后续唤醒。当前上下文内已发送的历史图片仍会随追问或重新生成提交。预览会写入本地缓存，删除单条会话不会删除外部查看器中的副本。
+- 当前版本仍使用自绘按钮，尚未完成所有键盘和辅助技术场景验证。公式支持常见分式、根式、矩阵等表达，无法覆盖整个 TeX 语法。正文和代码支持划词复制，表格与独立公式的选择仍有限。
+- 以服务返回结束标记作为流完整性的必要条件。未对真实模型、联网工具、代理、取消时序、中文输入法、多屏混合 DPI 或长时间运行作端到端验收。
+- 数据库发现损坏并且存在日志旁文件时会停止自动替换，以免丢失事务。请保留包含这些文件的整个目录。
+- 本地候选版未进行代码签名。测试方法与后续优先级见 [项目审视](REVIEW.md)。

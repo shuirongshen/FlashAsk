@@ -1,61 +1,40 @@
 # FlashAsk
 
-**Everything for AI — AI is one keystroke away.**
+按 `Alt + Space`，输入「为什么报错？」，按 `Enter`。FlashAsk 在唤醒前截取前台窗口所在的整块显示器，浮窗出现在当前屏幕下方，发送后向上展开回答。按 `Esc` 收起，回到原来的工作窗口。
 
-FlashAsk is an ultra-lightweight, native C++20 Windows AI assistant built with Win32, Direct2D, DirectWrite, WinHTTP, WIC, and SQLite. Press `Alt + Space` from any application, type *"Why is this throwing an error?"*, and press `Enter` — FlashAsk automatically captures your active screen before appearing so DeepSeek immediately sees what you see.
+FlashAsk 是独立的 Windows x64 原生程序，与 DeepSeek 无官方隶属关系。
 
-> **Disclaimer**: FlashAsk is an independent open-source project and is **not** an official DeepSeek product.
+## 使用
 
-## Core Workflow
+界面预览　[唤醒窗](docs/previews/wake-light.png) · [深色对话](docs/previews/chat-dark.png) · [浅色对话](docs/previews/chat.png) · [窄窗多图](docs/previews/multi.png)
 
-1. Press `Alt + Space` from any application.
-2. FlashAsk captures the full active monitor **before** showing its window (never capturing itself).
-3. The assistant appears immediately with the input box focused while WIC PNG/JPEG compression runs asynchronously in the background.
-4. A screenshot thumbnail and delete button appear above the input box (replacing any older unsent screenshot on each wake).
-5. Type your question and press `Enter`. If encoding is still finishing, FlashAsk waits briefly and sends both your text and screenshot together — never dropping the image.
+- 从系统托盘退出旧版本，再双击新版 `FlashAsk.exe`。两个版本共用单实例、凭据和本地历史，程序文件可以单独放置。
+- 首次使用点底栏的设置按钮，保存自己的 DeepSeek API Key。若快捷键冲突，从托盘打开设置更换。
+- 「截图」开启后，下次唤醒时自动截屏。关闭会撤掉当前尚未发送的自动截图。附件旁的 × 只移除那一张，点附件可预览。最多同时附带六张图片，支持粘贴及拖放。
+- `Enter` 发送，`Shift + Enter` 换行。等待截图时可以取消。生成时可以写追问，等回答结束再按回车，或点方块停止。
+- `Ctrl + N` 开始新对话，保留草稿和本次附件。`Ctrl + H` 打开历史，单击或按回车打开对话，右键可删除，按 `Esc` 返回。打开另一条对话或新建对话会停止当前生成。
+- 每次唤醒会在空输入框中换一句问候。首次发送后窗口展开。收起后继续生成，再次唤醒仍在同一对话。对话中选中文字后，首次按 `Esc` 清除选区。
 
-## Features
+## 数据与隐私
 
-- **Native & Portable**: Single ~2.0 MB Windows x64 executable with zero Electron, Chromium, WebView2, Node.js, or Python runtimes, and zero external DLL dependencies.
-- **Auto Full-Screen Capture on Wake**: Enabled by default on first install; toggled alongside **Deep Thinking** and **Web Search** (`● 附带截屏`). Turning it off immediately clears the pending screenshot and persists your choice; turning it back on captures the current screen automatically. No region-selection overlay, no extra hotkey, and zero background screen polling. Also supports `Ctrl + V` clipboard image paste.
-- **DeepSeek V4.1 Flash (`deepseek-flash`)**: SSE streaming (chunk & UTF-8 split safe, continues in background when hidden), collapsible Deep Thinking, official server-side Web Search (`deepseek_web_search` / `deepseek_read_url`) with clickable citations, multi-turn `reasoning_content` / `server_tool_calls` preservation, stop/regenerate, usage stats, and full HTTP error mapping.
-- **Markdown & Math**: Headings, bold/italic, lists, blockquotes, tables, copyable fenced code blocks, safe `http(s)` links, and native Unicode LaTeX math formatting (see `docs/KNOWN_ISSUES.md`).
-- **Local SQLite History**: Paginated history sidebar, keyword search, local title generation, schema migrations, and crash/corruption recovery.
-- **Native Light & Dark Themes**: Follows Windows system theme, Per-Monitor V2 DPI scaling, and IME-safe CJK input.
+- 发送前检查截图是否包含其他窗口或敏感信息。截图默认开启。无法定位前台显示器时尝试鼠标所在显示器。预览图片时会将文件写到 `%LOCALAPPDATA%\FlashAsk\preview_cache`，并调用系统图片查看器。
+- 发送或重新生成会向 `https://api.deepseek.com/chat/completions` 提交当前上下文。**追问会再次发送历史图片**。关闭自动截图不移除以前发过的图片。要切断旧上下文，用 `Ctrl + N`。已提交的请求无法通过本地删除撤回。
+- 密钥使用 Windows 凭据管理器。对话、图片和偏好保存在 `%LOCALAPPDATA%\FlashAsk\flashask.db`，数据库本身未加密。发送失败的内容也可能留在本地。删除单条对话不清除外部预览缓存。设置中清空全部历史时会尝试同时清理预览。
+- 本机日志 `crash.log` 用于诊断。分享日志前请检查内容。
 
-## Privacy & Data Handling
+## 构建与测试
 
-- **First-Use Notice**: On first use with auto-capture enabled, FlashAsk explicitly informs you that waking the window captures your screen and uploads it only when you actively send a message.
-- **Zero Unsolicited Uploads**: Screenshots stay strictly in memory and are **never** uploaded unless you press Send. No background continuous capture or screen monitoring exists.
-- **API Key**: Stored exclusively in the Windows Credential Manager (`CredWriteW`). Never written to plaintext config files or logs, and wiped with `SecureZeroMemory`. Get a key at [platform.deepseek.com](https://platform.deepseek.com/).
-- **Local Data**: Conversations and UI preferences are stored locally in `%LOCALAPPDATA%\FlashAsk\flashask.db` and can be cleared in Settings.
-- **Network Traffic**: Zero telemetry, ads, or relay servers. Direct HTTPS (TLS 1.2/1.3 strict cert verification) to `https://api.deepseek.com` only on user send.
+安装 Visual Studio C++ 桌面开发工具、Windows SDK、CMake 与 Ninja 后，在项目目录运行 `.\build.ps1`。默认的 Release 产物位于 `build\win64-Release\FlashAsk.exe`。脚本自动运行核心单测与离屏窗口测试。已提交的 ICO 可直接编译，修改矢量源后用 `.\assets\build-icon.ps1` 重新生成。
 
-## Keyboard Shortcuts
+## 项目资料
 
-| Shortcut | Action |
-| :--- | :--- |
-| `Alt + Space` | Wake (auto-capturing active screen if enabled) / Hide (configurable) |
-| `Esc` | Hide window and restore previous app focus |
-| `Enter` | Send message + attached screenshot (IME-safe; waits if encoding) |
-| `Shift + Enter` | Insert newline |
-| `Ctrl + N` | New conversation |
-| `Ctrl + V` | Paste clipboard image (or text) |
-
-## Build & Test (Windows)
-
-```powershell
-.\build.ps1 -Config Release -Package
-.\test.ps1 -RunMemoryBench -IdleSeconds 60
-```
-
-## Documentation
-
-- [Architecture](docs/ARCHITECTURE.md)
-- [Performance & Verification](docs/PERFORMANCE.md)
-- [Known Issues](docs/KNOWN_ISSUES.md)
-- [Third-Party Licenses](docs/THIRD_PARTY_LICENSES.md)
-- [Changelog](CHANGELOG.md)
+- [项目审视与后续优先级](docs/REVIEW.md)
+- [完整迭代记录](docs/ITERATION_LOG.md)
+- [架构说明](docs/ARCHITECTURE.md)
+- [性能与验证](docs/PERFORMANCE.md)
+- [已知限制](docs/KNOWN_ISSUES.md)
+- [第三方许可](docs/THIRD_PARTY_LICENSES.md)
+- [更新记录](CHANGELOG.md)
 
 ## License
 
