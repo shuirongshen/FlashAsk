@@ -1,65 +1,82 @@
-# FlashAsk
+<p align="center">
+  <img src="assets/mark.png" width="56" height="56" alt="">
+</p>
+<h1 align="center">FlashAsk</h1>
+<p align="center">Windows 原生截图问答工具 · <kbd>Alt</kbd> + <kbd>Space</kbd> 唤醒，<kbd>Esc</kbd> 收起</p>
+<p align="center">
+  <a href="https://github.com/shuirongshen/FlashAsk/releases/latest"><strong>下载 Windows x64 便携版</strong></a> ·
+  <a href="CHANGELOG.md">更新记录</a> ·
+  <a href="https://github.com/shuirongshen/FlashAsk/issues">反馈问题</a>
+</p>
 
-FlashAsk 是一个 Windows 原生截图问答工具。按 `Alt + Space`，它会先截取前台窗口所在的整块屏幕，再在屏幕下方打开输入框。打一句「这里为什么报错？」并按 `Enter`，回答就会向上展开。按 `Esc` 收起，回到原来的工作窗口。
+我写 C 的时候，偶尔会盯着一行报错看半天。要是旁边坐着个人，我大概会指着屏幕问一句「这里为什么报错？」
 
-<img src="docs/previews/wake-dark.png" alt="FlashAsk 深色唤醒浮窗，截图、思考、联网及操作按钮均在底部" width="680">
+可要把这句话发给 AI，我得先切到浏览器，贴上代码，再回去找那行报错。
 
-[浅色浮窗](docs/previews/wake-light.png) · [对话预览](docs/previews/chat-dark.png)
+我做 FlashAsk，就是想让「这里」两个字也管用。
 
-## 下载与使用
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="docs/previews/chat-dark.png">
+    <img src="docs/previews/chat.png" width="600" alt="FlashAsk 对话示例。附上 main.c 的截图，问「为什么报错？」，回答指出第 5 行末尾少了一个分号。">
+  </picture>
+</p>
 
-适用于 Windows x64。到仓库的 Releases 下载 `FlashAsk-1.2.7-win64-portable.zip`，解压并运行 `FlashAsk.exe`。在底栏设置里保存自己的 DeepSeek API Key。FlashAsk 是独立项目，由 DeepSeek API 提供回答。
+按下 `Alt + Space`，FlashAsk 先截下眼前的画面，再从屏幕下方弹出[输入框](docs/previews/wake-light.png)。光标已经在里面了。打完字按 `Enter`，回答就从输入框上方展开。
 
-首次运行如果出现「Windows 已保护你的电脑」，点「更多信息」→「仍要运行」。程序尚未做代码签名，这一步每次换新版都会出现一次。
+我最喜欢的是最后一下 `Esc`。浮窗收起来，光标回到编辑器，刚好可以把那个分号补上。
 
-| 操作 | 快捷键 |
-| --- | --- |
-| 唤醒或收起 | `Alt + Space` |
-| 发送 / 换行 | `Enter` / `Shift + Enter` |
-| 新对话 / 历史 | `Ctrl + N` / `Ctrl + H` |
+## 第一次用
 
-可以在底栏关闭自动截图，或点附件旁的 × 移除单张图片。支持粘贴和拖放，每条消息最多附带六张图片。收起浮窗后，正在生成的回答会继续。
+1. 在[下载页](https://github.com/shuirongshen/FlashAsk/releases/latest)选择文件名以 `win64-portable.zip` 结尾的压缩包，解压后运行 `FlashAsk.exe`。程序目前未签名。
+2. 打开浮窗底栏的设置，填入自己的 [DeepSeek API Key](https://platform.deepseek.com/)。如果快捷键和别的软件冲突，也可以在这里改。
+3. 按 `Esc` 收起浮窗，回到想问的画面，再按 `Alt + Space`。发送前看一眼缩略图，确认这张图可以发出去。
 
-## 图片和本地数据
+**默认截取前台窗口所在的整块屏幕**，同一块屏幕上的其他窗口也会入镜。点底栏的「截图」可以关掉自动截图，同时移除这次还没发出的自动截图。重新打开后，下次唤醒生效。
 
-- 自动截图默认开启。截图在本机准备，在你发送或重新生成时，FlashAsk 才向 DeepSeek 提交当前上下文。同一对话的追问可能再次发送历史图片。需要切断旧上下文时，开启新对话。
-- API Key 保存在 Windows 凭据管理器。对话、图片和偏好保存在 `%LOCALAPPDATA%\FlashAsk\flashask.db`，数据库未加密。用系统查看器打开图片时，预览文件写入同一目录下的 `preview_cache`。
-- 程序当前未签名。[已知限制](docs/KNOWN_ISSUES.md)
+## 再问一句
 
-## 性能实测
+比如刚才那个分号，还可以接着问「那为什么编译器指的是下一行？」
 
-以下是 Release 构建在 Windows 11（i5-11320H、16 GB、1920×1080）上的一次实测，用进程计数器采样，和任务管理器同源：
+- 想换个话题，按 `Ctrl + N` 开新对话。按 `Ctrl + H` 能翻到[之前的对话](docs/previews/history-light.png)。
+- 想只问一小块内容，可以关掉自动截图，自己截好后粘贴进来。也可以拖入图片，每条消息最多六张。
+- `Shift + Enter` 换行。回答还没写完就按了 `Esc` 也没关系，收起后它会继续生成。
 
-| 指标 | 实测 |
-| --- | --- |
-| 进程创建到主窗口就绪 | 约 0.20 秒 |
-| 托盘待机工作集 | 17 MB |
-| 托盘待机私有提交 | 4.3 MB |
-| 窗口展开、空闲 10 秒后工作集 | 54 MB |
-| 窗口展开、空闲 10 秒后私有提交 | 38 MB |
-| 空闲 CPU（20 秒平均） | 0.47% |
-| 线程 / 句柄 | 7 / 290 |
+## 截图去了哪里？
 
-两点需要说明。任务管理器「内存」列显示的是私有工作集，通常比上表的私有提交小得多，后台待机久了系统还会把工作集裁到几 MB，所以同一个程序可能显示 2 MB，也可能显示 50 MB，都不算错。另外，离屏测试的耗时不能用来推算热键唤醒延迟；唤醒还包括同步截图、缩略图和一次 DWM 提交。
+唤醒时，截图先留在本机。只有发送或重新生成时，FlashAsk 才会把问题和相关上下文交给 DeepSeek。**同一对话里的旧图片可能随追问再次发送**，即使已经关掉了自动截图。想从空白上下文开始，按 `Ctrl + N`。
 
-执行 `.\test.ps1 -RunMemoryBench` 可以复现托盘待机那两行数字。窗口展开后的占用取决于历史会话里的图片数量。
+密钥存在 Windows 凭据管理器。对话、已发送的图片和设置保存在 `%LOCALAPPDATA%\FlashAsk\flashask.db`，数据库未加密。用系统看图程序打开图片时，同一目录下的 `preview_cache` 还会留一份预览文件。
+
+## 收起之后
+
+一天里，FlashAsk 大部分时间都在等我按快捷键。收起窗口时，它会释放绘图资源，清理一部分数据库缓存，留下还没写完的草稿。
+
+早期开发时，我拍过两张任务管理器的照片。一张里浮窗还显示着一页积分推导，FlashAsk 那一行写着 **8.4 MB**。另一张里是 **1.9 MB**。这是两个瞬间的读数，实际占用会随图片、对话和系统状态变化。[查看测量记录和方法](docs/PERFORMANCE.md)
+
+## 还有两处没修好
+
+- 拖动窗口上边或下边调整高度时，浮窗仍会闪烁。
+- 想把浮窗挪开时，无法通过拖动调整它的位置。
+
+[已知问题](docs/KNOWN_ISSUES.md) · [提交反馈](https://github.com/shuirongshen/FlashAsk/issues/new)
 
 ## 从源码构建
 
-安装 Visual Studio C++ 桌面开发工具、Windows SDK、CMake 3.22 或更新版本及 Ninja，在 PowerShell 中运行以下命令。
+FlashAsk 用 C++20 写成。窗口和输入框用 Win32，文字与图形用 DirectWrite 和 Direct2D。SQLite 编进了程序，运行时只需要一个 EXE。
+
+安装 Visual Studio 的「使用 C++ 的桌面开发」工作负载、Windows SDK、CMake 3.22 或更高版本和 Ninja。然后在仓库根目录打开 PowerShell，运行构建脚本。
 
 ```powershell
 .\build.ps1
 ```
 
-脚本会构建 Release 并运行核心测试和原生窗口测试。可执行文件位于 `build\win64-Release\FlashAsk.exe`。
+脚本会构建 Release 并运行核心测试和原生窗口测试。生成的程序在 `build\win64-Release\FlashAsk.exe`。
 
-如果提示「在此系统上禁止运行脚本」，改用 `powershell -ExecutionPolicy Bypass -File .\build.ps1`。
+[Windows CI](https://github.com/shuirongshen/FlashAsk/actions/workflows/windows.yml) · [架构](docs/ARCHITECTURE.md) · [开发沿革](docs/ITERATION_LOG.md) · [发布流程](docs/RELEASING.md)
 
-[架构](docs/ARCHITECTURE.md) · [更新记录](CHANGELOG.md) · [发布流程](docs/RELEASING.md)
+---
 
-## 许可
-
-FlashAsk 采用 [MIT 许可证](LICENSE)。随附依赖按各自的许可分发。[第三方许可](docs/THIRD_PARTY_LICENSES.md)
+[MIT 许可证](LICENSE) · [第三方许可](docs/THIRD_PARTY_LICENSES.md)
 
 本项目的部分代码、测试和文档使用了 AI 辅助编写。
