@@ -1,5 +1,7 @@
 # Build directories
 build/
+/build_host/
+/build_win64/
 out/
 cmake-build-*/
 
@@ -26,6 +28,13 @@ cmake-build-*/
 FlashAsk-*-portable/
 FlashAsk-*-portable.zip
 FlashAsk_History/
+
+# Local credentials and application data
+.env
+.env.local
+/flashask.db
+/flashask.db-*
+/preview_cache/
 
 # Logs & temporary files
 *.log

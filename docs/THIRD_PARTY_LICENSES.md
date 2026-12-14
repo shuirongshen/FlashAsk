@@ -1,10 +1,39 @@
 # Third-Party Licenses
 
-FlashAsk keeps third-party dependencies strictly minimal. All bundled dependencies are compatible with the MIT License.
+## SQLite 3.53.4
 
-| Dependency | Version | License | Usage | Source |
-| :--- | :--- | :--- | :--- | :--- |
-| SQLite Amalgamation (`sqlite3.c`, `sqlite3.h`) | 3.53.4 | Public Domain | Local conversation & settings database | https://www.sqlite.org/ |
-| nlohmann/json | 3.11.2 | MIT License | DeepSeek Chat Completions JSON serialization & parsing | https://github.com/nlohmann/json |
+The bundled SQLite amalgamation is dedicated to the public domain.
+See [SQLite's copyright and public-domain dedication](https://www.sqlite.org/copyright.html).
 
-All Windows graphics, networking, imaging, and credential storage features use native Windows OS APIs (Win32, Direct2D, DirectWrite, WinHTTP, WIC, Windows Credential Manager) with no bundled third-party runtimes.
+## JSON for Modern C++ 3.11.2
+
+The vendored headers carry the MIT notices below, including notices on bundled or adapted code.
+See the [upstream license for version 3.11.2](https://github.com/nlohmann/json/blob/v3.11.2/LICENSE.MIT).
+
+```text
+MIT License
+
+Copyright (c) 2013-2022 Niels Lohmann
+Copyright (c) 2016-2021 Evan Nemerson
+Copyright (c) 2009 Florian Loitsch
+Copyright (c) 2008-2009 Björn Hoehrmann
+Copyright (c) 2018 The Abseil Authors
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
+```

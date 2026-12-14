@@ -1,41 +1,43 @@
 # FlashAsk
 
-按 `Alt + Space`，输入「为什么报错？」，按 `Enter`。FlashAsk 在唤醒前截取前台窗口所在的整块显示器，浮窗出现在当前屏幕下方，发送后向上展开回答。按 `Esc` 收起，回到原来的工作窗口。
+FlashAsk 是一个 Windows 原生截图问答工具。按 `Alt + Space`，它会先截取前台窗口所在的整块屏幕，再在屏幕下方打开输入框。打一句「这里为什么报错？」并按 `Enter`，回答就会向上展开。按 `Esc` 收起，回到原来的工作窗口。
 
-FlashAsk 是独立的 Windows x64 原生程序，与 DeepSeek 无官方隶属关系。
+<img src="docs/previews/wake-dark.png" alt="FlashAsk 深色唤醒浮窗，截图、思考、联网及操作按钮均在底部" width="680">
 
-## 使用
+[浅色浮窗](docs/previews/wake-light.png) · [对话预览](docs/previews/chat-dark.png)
 
-界面预览　[唤醒窗](docs/previews/wake-light.png) · [深色对话](docs/previews/chat-dark.png) · [浅色对话](docs/previews/chat.png) · [窄窗多图](docs/previews/multi.png)
+## 下载与使用
 
-- 从系统托盘退出旧版本，再双击新版 `FlashAsk.exe`。两个版本共用单实例、凭据和本地历史，程序文件可以单独放置。
-- 首次使用点底栏的设置按钮，保存自己的 DeepSeek API Key。若快捷键冲突，从托盘打开设置更换。
-- 「截图」开启后，下次唤醒时自动截屏。关闭会撤掉当前尚未发送的自动截图。附件旁的 × 只移除那一张，点附件可预览。最多同时附带六张图片，支持粘贴及拖放。
-- `Enter` 发送，`Shift + Enter` 换行。等待截图时可以取消。生成时可以写追问，等回答结束再按回车，或点方块停止。
-- `Ctrl + N` 开始新对话，保留草稿和本次附件。`Ctrl + H` 打开历史，单击或按回车打开对话，右键可删除，按 `Esc` 返回。打开另一条对话或新建对话会停止当前生成。
-- 每次唤醒会在空输入框中换一句问候。首次发送后窗口展开。收起后继续生成，再次唤醒仍在同一对话。对话中选中文字后，首次按 `Esc` 清除选区。
+适用于 Windows x64。到仓库的 Releases 下载 `FlashAsk-1.2.7-win64-portable.zip`，解压并运行 `FlashAsk.exe`。在底栏设置里保存自己的 DeepSeek API Key。FlashAsk 是独立项目，由 DeepSeek API 提供回答。
 
-## 数据与隐私
+| 操作 | 快捷键 |
+| --- | --- |
+| 唤醒或收起 | `Alt + Space` |
+| 发送 / 换行 | `Enter` / `Shift + Enter` |
+| 新对话 / 历史 | `Ctrl + N` / `Ctrl + H` |
 
-- 发送前检查截图是否包含其他窗口或敏感信息。截图默认开启。无法定位前台显示器时尝试鼠标所在显示器。预览图片时会将文件写到 `%LOCALAPPDATA%\FlashAsk\preview_cache`，并调用系统图片查看器。
-- 发送或重新生成会向 `https://api.deepseek.com/chat/completions` 提交当前上下文。**追问会再次发送历史图片**。关闭自动截图不移除以前发过的图片。要切断旧上下文，用 `Ctrl + N`。已提交的请求无法通过本地删除撤回。
-- 密钥使用 Windows 凭据管理器。对话、图片和偏好保存在 `%LOCALAPPDATA%\FlashAsk\flashask.db`，数据库本身未加密。发送失败的内容也可能留在本地。删除单条对话不清除外部预览缓存。设置中清空全部历史时会尝试同时清理预览。
-- 本机日志 `crash.log` 用于诊断。分享日志前请检查内容。
+可以在底栏关闭自动截图，或点附件旁的 × 移除单张图片。支持粘贴和拖放，每条消息最多附带六张图片。收起浮窗后，正在生成的回答会继续。
 
-## 构建与测试
+## 图片和本地数据
 
-安装 Visual Studio C++ 桌面开发工具、Windows SDK、CMake 与 Ninja 后，在项目目录运行 `.\build.ps1`。默认的 Release 产物位于 `build\win64-Release\FlashAsk.exe`。脚本自动运行核心单测与离屏窗口测试。已提交的 ICO 可直接编译，修改矢量源后用 `.\assets\build-icon.ps1` 重新生成。
+- 自动截图默认开启。截图在本机准备，在你发送或重新生成时，FlashAsk 才向 DeepSeek 提交当前上下文。同一对话的追问可能再次发送历史图片。需要切断旧上下文时，开启新对话。
+- API Key 保存在 Windows 凭据管理器。对话、图片和偏好保存在 `%LOCALAPPDATA%\FlashAsk\flashask.db`，数据库未加密。用系统查看器打开图片时，预览文件写入同一目录下的 `preview_cache`。
+- 程序当前未签名。[已知限制](docs/KNOWN_ISSUES.md)
 
-## 项目资料
+## 从源码构建
 
-- [项目审视与后续优先级](docs/REVIEW.md)
-- [完整迭代记录](docs/ITERATION_LOG.md)
-- [架构说明](docs/ARCHITECTURE.md)
-- [性能与验证](docs/PERFORMANCE.md)
-- [已知限制](docs/KNOWN_ISSUES.md)
-- [第三方许可](docs/THIRD_PARTY_LICENSES.md)
-- [更新记录](CHANGELOG.md)
+安装 Visual Studio C++ 桌面开发工具、Windows SDK、CMake 3.22 或更新版本及 Ninja，在 PowerShell 中运行以下命令。
 
-## License
+```powershell
+.\build.ps1
+```
 
-[MIT License](LICENSE)
+脚本会构建 Release 并运行核心测试和原生窗口测试。可执行文件位于 `build\win64-Release\FlashAsk.exe`。
+
+[架构](docs/ARCHITECTURE.md) · [更新记录](CHANGELOG.md) · [发布流程](docs/RELEASING.md)
+
+## 许可
+
+FlashAsk 采用 [MIT 许可证](LICENSE)。随附依赖按各自的许可分发。[第三方许可](docs/THIRD_PARTY_LICENSES.md)
+
+本项目的部分代码、测试和文档使用了 AI 辅助编写。
