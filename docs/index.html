@@ -1,0 +1,143 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <title>FlashAsk — 别让一个问题，打断手头的事。</title>
+  <link rel="icon" href="assets/mark.svg">
+  <link rel="stylesheet" href="site/style.css">
+  <script src="site/shared.js" defer></script>
+  <script src="site/script.js" defer></script>
+</head>
+<body>
+  <svg class="symbols" aria-hidden="true" xmlns="http://www.w3.org/2000/svg">
+    <symbol id="star" viewBox="0 0 40 40"><path fill="currentColor" d="M19 1Q20-1 21 1C24 13 27 16 39 19Q41 20 39 21C27 24 24 27 21 39Q20 41 19 39C16 27 13 24 1 21Q-1 20 1 19C13 16 16 13 19 1Z"/></symbol>
+    <symbol id="win" viewBox="0 0 20 20"><path fill="currentColor" d="M1 1H9.3V9.3H1zM10.7 1H19V9.3H10.7zM1 10.7H9.3V19H1zM10.7 10.7H19V19H10.7z"/></symbol>
+    <symbol id="out" viewBox="0 0 20 20"><path d="M4 16 16 4M4 4H16V16" fill="none" stroke="currentColor" stroke-width="1.7"/></symbol>
+    <symbol id="right" viewBox="0 0 24 24"><path d="M3 12H21M13 4L21 12 13 20" fill="none" stroke="currentColor" stroke-width="1.5"/></symbol>
+  </svg>
+  <header>
+    <div class="identity">
+      <button id="logo" aria-label="FlashAsk，换一句问候"><svg><use href="#star"/></svg>FlashAsk</button>
+      <span id="greeting" role="status"></span>
+    </div>
+    <nav><a href="#scenarios">使用场景</a><a href="#workflow">工作方式</a><a href="performance.html">Performance</a><a href="qa.html">Q&amp;A</a></nav>
+    <div class="links"><a href="https://github.com/shuirongshen/FlashAsk">GitHub <svg><use href="#out"/></svg></a>
+      <a class="download small" href="#download">下载 <span>↓</span></a>
+    </div>
+  </header>
+  <main>
+    <section class="hero" id="home" aria-label="FlashAsk 产品介绍">
+      <div class="mast">
+        <h1>Flash<i>Ask</i></h1>
+        <span class="version">v1.2.9</span>
+      </div>
+      <div class="intro">
+        <h2>别让一个问题，<br>打断手头的事。</h2>
+        <p>一个轻巧的 Windows 原生 AI 助手。<br>按下快捷键，直接问眼前的画面。</p>
+        <a class="download" href="https://github.com/shuirongshen/FlashAsk/releases/download/v1.2.9/FlashAsk-1.2.9-win64-portable.zip"><svg><use href="#win"/></svg>下载 Windows 版</a>
+        <span class="spec">x64&nbsp; · &nbsp;免安装<br>需自备 <a href="qa.html#key">DeepSeek API Key</a></span>
+      </div>
+      <div class="product">
+        <button id="shortcut" aria-label="切换唤醒和提问预览" aria-pressed="true">
+          <kbd>Alt</kbd><b>+</b><kbd>Space</kbd>
+        </button>
+        <svg class="gesture" viewBox="0 0 143 110" aria-hidden="true">
+          <path d="M129 4C148 57 78 72 75 46C72 23 139 51 46 90Q31 96 9 94M29 79Q22 87 7 94L31 105"/>
+        </svg>
+        <img id="floating" src="previews/composer-dark.png" alt="FlashAsk 提问浮窗，附上当前屏幕并问为什么报错">
+        <div class="appearance" role="group" aria-label="浮窗外观">
+          <button data-mode="light" aria-pressed="false"><svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="4"/><path d="M12 1v4m0 14v4M1 12h4m14 0h4M4 4l3 3m10 10 3 3M4 20l3-3M17 7l3-3"/></svg>浅色</button>
+          <button data-mode="dark" aria-pressed="true"><svg viewBox="0 0 24 24"><path d="M21 14A9 9 0 0 1 10 3 9.2 9.2 0 1 0 21 14Z"/></svg>深色</button>
+        </div>
+      </div>
+      <a href="#scenarios" class="down"><svg viewBox="0 0 18 30"><path d="M9 0v28M1 20l8 8 8-8"/></svg>使用场景</a>
+    </section>
+
+    <section id="scenarios" aria-label="使用场景" data-case="0">
+      <div class="scene-stage">
+        <div class="hours" aria-label="切换日常场景">
+          <button aria-pressed="true">09:15</button>
+          <button aria-pressed="false">14:30</button>
+          <button aria-pressed="false">21:00</button>
+        </div>
+        <div class="case-copy">
+          <div class="picker">
+            <button id="scene-toggle" aria-haspopup="listbox" aria-expanded="false" aria-controls="scene-list">
+              <span>写代码时</span><svg viewBox="0 0 16 16"><path d="m3 6 5 5 5-5"/></svg>
+            </button>
+            <div id="scene-list" role="listbox" aria-label="选择使用场景" hidden>
+              <button role="option" aria-selected="true" tabindex="-1">写代码时</button>
+              <button role="option" aria-selected="false" tabindex="-1">读论文时</button>
+              <button role="option" aria-selected="false" tabindex="-1">整理思路时</button>
+            </div>
+          </div>
+          <div aria-live="polite">
+            <h2 id="question">这里为什么<br><em>报错？</em></h2>
+            <p id="description">编译器指向了 return 那一行。<br>我盯了半天，漏掉的分号却在上一行。</p>
+          </div>
+          <div class="pager">
+            <button id="prev" aria-label="上一个场景"><svg><use href="#right"/></svg></button>
+            <button id="next" aria-label="下一个场景"><svg><use href="#right"/></svg></button>
+            <span><b id="number">01</b> / 03</span>
+          </div>
+        </div>
+        <div class="plates">
+          <div class="page" data-depth="0">
+            <div class="sample code">
+              <div class="file">main.c</div>
+              <pre><span>#include &lt;stdio.h&gt;</span>
+<span></span>
+<span>int main(void) {</span>
+<span>    int x = 42;</span>
+<span class="fault">    printf("%d", x)<button id="semi" aria-pressed="false" aria-label="补上分号">;</button></span>
+<span>    return 0;</span>
+<span>}</span></pre>
+            </div>
+            <div class="answer"><img src="previews/chat.png" alt="真实回答局部，指出第 5 行末尾少了一个分号"></div>
+          </div>
+          <div class="page" data-depth="1" inert>
+            <div class="sample paper"><small>ABSTRACT</small><p>When people switch between tasks, <mark>part of their attention</mark> can stay with the task they just left.</p></div>
+            <div class="answer"><img src="previews/wake-light.png" alt="读到不熟悉的说法，唤醒 FlashAsk"></div>
+          </div>
+          <div class="page" data-depth="2" inert>
+            <div class="sample notes"><small>明天的分享</small><p>一次编译错误<br>一个桌面小工具<br>第一次开源</p></div>
+            <div class="answer"><img src="previews/history.png" alt="回到本地历史，找到那次报错"></div>
+          </div>
+          <div class="annotation"><span id="note" role="status">试试补上第 5 行的分号。</span><button id="full">查看完整截图 <svg><use href="#out"/></svg></button></div>
+        </div>
+      </div>
+    </section>
+
+    <section id="workflow" aria-label="工作方式">
+      <div class="steps">
+        <article><h2>按下 <i>Alt + Space</i></h2><p>浮窗从屏幕下方出现，光标已经在输入框里。</p></article>
+        <article><h2>看一眼截图</h2><p>默认截取前台窗口所在的整块屏幕。发送前可以移除图片，或关掉自动截图。</p></article>
+        <article><h2>问完，按 <i>Enter</i></h2><p>回答在输入框上方逐行展开。接着追问时，同一对话中的图片可能再次发送给 DeepSeek。</p></article>
+        <article><h2>再按 <i>Alt + Space</i></h2><p>收起浮窗，回到刚才那行代码。以后想再看这段回答，打开浮窗，按 Ctrl + H 就能找到。</p></article>
+      </div>
+      <div class="sticky"><img id="demo" src="previews/wake-dark.png" alt="紧凑唤醒窗口"></div>
+    </section>
+    <section id="performance" aria-label="便携版体积">
+      <div class="weight">
+        <strong>0.8<i> MB</i></strong>
+        <p>v1.2.9 &nbsp; / &nbsp; Windows x64 &nbsp; / &nbsp; 便携版 ZIP</p>
+      </div>
+      <div class="why">
+        <h2>大多数时候，<br>它只是在<em>等。</em></h2>
+        <p>我写代码时，编辑器开一整天，FlashAsk 可能只用几分钟。浮窗收起后，它会释放绘图资源，把草稿留到下次。</p>
+        <a class="text-link" href="performance.html">看实测数据与实现 <svg><use href="#right"/></svg></a>
+      </div>
+    </section>
+    <section id="download">
+      <h2>从刚才那一行，<em>继续。</em></h2>
+      <p>解压后运行 FlashAsk.exe。需自备 <a href="qa.html#key">DeepSeek API Key</a>。</p>
+      <a class="download" href="https://github.com/shuirongshen/FlashAsk/releases/download/v1.2.9/FlashAsk-1.2.9-win64-portable.zip"><svg><use href="#win"/></svg>下载 Windows 版</a>
+      <a href="qa.html#smartscreen">遇到 Windows 保护提示？</a>
+    </section>
+  </main>
+  <footer><a href="#home">FlashAsk ↑</a><a class="license" href="https://github.com/shuirongshen/FlashAsk/blob/main/LICENSE">MIT 开源 ↗</a><div><button id="sign" aria-expanded="false" aria-controls="letter"><img src="assets/amos.svg" alt="Amos 手写签名"></button>
+    <aside id="letter" hidden>做这个小工具时，我只是希望有一天，自己不再只是寻找别人写好的工具，而是有能力亲手创造真正需要的东西。<br><br>谢谢你来看看它。<br>Amos</aside></div></footer>
+  <dialog><button aria-label="关闭预览">×</button><img alt=""></dialog>
+</body>
+</html>
