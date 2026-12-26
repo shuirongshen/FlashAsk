@@ -309,6 +309,16 @@ void TestMarkdownAndMathParser() {
     EXPECT_TRUE(found_safe_link);
     EXPECT_TRUE(!found_unsafe_link);
 
+    const auto steps = render::ParseMarkdown("步骤如下：\n1. 打开文件\n2. 保存文件");
+    EXPECT_EQ(steps.blocks.size(), 3u);
+    if (steps.blocks.size() == 3) {
+        EXPECT_EQ(steps.blocks[0].type, render::BlockType::Paragraph);
+        EXPECT_EQ(steps.blocks[1].type, render::BlockType::OrderedListItem);
+        EXPECT_EQ(steps.blocks[1].list_number, 1);
+        EXPECT_EQ(steps.blocks[2].type, render::BlockType::OrderedListItem);
+        EXPECT_EQ(steps.blocks[2].list_number, 2);
+    }
+
     auto m1 = render::FormatLatexToUnicode(R"(\frac{\alpha + \beta}{\sqrt{x^2 + 1}})");
     EXPECT_TRUE(m1.display_text.find("α") != std::string::npos);
     EXPECT_TRUE(m1.display_text.find("√(") != std::string::npos);
@@ -419,8 +429,11 @@ void TestSqliteDatabaseAndCorruptionRecovery() {
         db.Close();
     }
 
-    for (const auto& entry : std::filesystem::directory_iterator(std::filesystem::temp_directory_path(), ec)) {
-        if (entry.path().filename().string().starts_with("flashask_unit_test.db")) {
+    // Avoid converting unrelated Windows temp filenames to the local code page.
+    std::filesystem::remove(tmp, ec);
+    const auto backup_prefix = (tmp.filename() += ".corrupt.").native();
+    for (const auto& entry : std::filesystem::directory_iterator(tmp.parent_path(), ec)) {
+        if (entry.path().filename().native().starts_with(backup_prefix)) {
             std::filesystem::remove(entry.path(), ec);
         }
     }

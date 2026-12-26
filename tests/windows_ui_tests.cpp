@@ -1,7 +1,10 @@
 #include "ui/main_window.h"
+#include "platform/utf8.h"
 #include <commctrl.h>
 #include <dwmapi.h>
 #include <windowsx.h>
+#include <algorithm>
+#include <chrono>
 #include <fstream>
 #include <iostream>
 #include <stdexcept>
@@ -13,6 +16,120 @@ namespace flashask::ui {
 // Exercise the real HWNDs without a tray icon, global hotkey, clipboard, credentials,
 // desktop capture, network or the user's database. All pixels come from a memory DC.
 struct WindowTest {
+    static void CheckStreamingBlockLayout() {
+        using render::BlockType;
+        using render::HitActionType;
+        render::ChatRenderer renderer;
+        CHECK(renderer.InitializeFactories());
+        Message msg;
+        msg.id = 1;
+        msg.role = MessageRole::Assistant;
+        msg.status = MessageStatus::Streaming;
+        msg.content = "[参考](https://example.com)\n\n```c\nreturn 0;\n```\n\n"
+                      "1. 保存结果\n\n| 名称 | 值 |";
+        std::vector<render::HitTarget> targets;
+        auto layout = [&](float width) {
+            targets.clear();
+            return renderer.MeasureAndLayoutMessage(0, msg, width, 14, targets, false);
+        };
+        layout(680);
+        auto& entry = renderer.cache_.front();
+        CHECK(entry.blocks.size() == 4 && entry.blocks[3].type == BlockType::Paragraph);
+        const auto paragraph = entry.blocks[0].text_layout;
+        const auto code = entry.blocks[1].text_layout;
+        const auto list = entry.blocks[2].text_layout;
+        CHECK(paragraph && code && list);
+        const float before_thinking = entry.blocks[0].top_offset;
+
+        msg.reasoning_content = "比较两种结果。";
+        msg.thinking_expanded = true;
+        msg.content += "\n| --- | --- |\n| 一 | 二 |\n\n最后";
+        layout(680);
+        CHECK(entry.blocks.size() == 5 && entry.blocks[3].type == BlockType::Table);
+        CHECK(entry.blocks[3].table_rows.size() == 2);
+        CHECK(entry.blocks[0].top_offset > before_thinking);
+        CHECK(entry.blocks[0].text_layout.Get() == paragraph.Get());
+        CHECK(entry.blocks[1].text_layout.Get() == code.Get());
+        CHECK(entry.blocks[2].text_layout.Get() == list.Get());
+        const auto thinking = entry.thinking_layout;
+        const auto tail = entry.blocks[4].text_layout;
+        CHECK(thinking && tail);
+
+        msg.content += "一段";
+        const float streamed_height = layout(680);
+        CHECK(entry.thinking_layout.Get() == thinking.Get());
+        CHECK(entry.blocks[4].text_layout.Get() != tail.Get());
+        CHECK(entry.blocks[4].plain_wtext == L"最后一段");
+        CHECK(std::ranges::any_of(targets, [](const auto& hit) {
+            return hit.action == HitActionType::OpenUrl && hit.payload == "https://example.com";
+        }));
+
+        render::ChatRenderer cold;
+        CHECK(cold.InitializeFactories());
+        std::vector<render::HitTarget> cold_targets;
+        CHECK(cold.MeasureAndLayoutMessage(0, msg, 680, 14, cold_targets, false) == streamed_height);
+        CHECK(cold_targets.size() == targets.size());
+        for (size_t i = 0; i < targets.size(); ++i) {
+            const auto& a = targets[i];
+            const auto& b = cold_targets[i];
+            CHECK(a.action == b.action && a.payload == b.payload);
+            CHECK(a.rect.left == b.rect.left && a.rect.top == b.rect.top &&
+                  a.rect.right == b.rect.right && a.rect.bottom == b.rect.bottom);
+        }
+
+        layout(410);
+        CHECK(entry.blocks[0].text_layout && entry.blocks[0].text_layout.Get() != paragraph.Get());
+        const auto narrow_paragraph = entry.blocks[0].text_layout;
+        msg.status = MessageStatus::Complete;
+        layout(410);
+        CHECK(entry.blocks[0].text_layout.Get() == narrow_paragraph.Get());
+        CHECK(entry.streaming_blocks.empty());
+    }
+
+    static void BenchmarkStreamingLayout() {
+        constexpr std::wstring_view section =
+            L"### 检查输入\n\n"
+            L"先看编译器报告的第一条错误，再回到对应的函数检查参数。这里需要区分输入读取失败和计算结果不符合预期。"
+            L"标出最早出现异常的语句，保留能复现错误的最小输入，然后逐项核对函数的返回值、数组长度和下标范围。\n"
+            L"1. 检查变量是否初始化，以及循环退出后还会不会使用这个变量。\n"
+            L"2. 检查边界条件，先验证空输入，再验证长度为一和达到上限的情况。\n\n"
+            L"```c\nif (count > 0) {\n    printf(\"%d\\n\", count);\n}\n```\n\n";
+        std::wstring answer;
+        while (answer.size() < 5000) answer += section;
+        std::vector<std::string> chunks;
+        for (size_t i = 0; i < answer.size(); i += 32) {
+            chunks.push_back(utf8::FromWide(std::wstring_view(answer).substr(i, 32)));
+        }
+
+        render::ChatRenderer renderer;
+        CHECK(renderer.InitializeFactories());
+        std::vector<render::HitTarget> targets;
+        std::vector<double> timings;
+        timings.reserve(5 * chunks.size());
+        using Clock = std::chrono::steady_clock;
+        for (int pass = 0; pass < 6; ++pass) {
+            renderer.InvalidateLayout();
+            Message answer_message;
+            answer_message.id = 1;
+            answer_message.role = MessageRole::Assistant;
+            answer_message.status = MessageStatus::Streaming;
+            for (const auto& chunk : chunks) {
+                answer_message.content += chunk;
+                targets.clear();
+                const auto start = Clock::now();
+                const float height = renderer.MeasureAndLayoutMessage(0, answer_message, 680, 14, targets, false);
+                const auto end = Clock::now();
+                CHECK(height > 0);
+                if (pass > 0) timings.push_back(std::chrono::duration<double, std::milli>(end - start).count());
+            }
+        }
+        std::sort(timings.begin(), timings.end());
+        const size_t p95 = (timings.size() * 95 + 99) / 100 - 1;
+        std::cout << answer.size() << " characters, " << chunks.size() << " frames/run, "
+                  << timings.size() << " timed frames, median " << timings[timings.size() / 2]
+                  << " ms, p95 " << timings[p95] << " ms\n";
+    }
+
     static void Snapshot(MainWindow& w, const char* filename) {
         platform::ScopedWindowDC dc(w.hwnd_);
         platform::UniqueMemDC buffer(CreateCompatibleDC(dc.Get()));
@@ -136,6 +253,45 @@ struct WindowTest {
         SelectObject(buffer.Get(), previous);
     }
 
+    static void CheckRadicalBounds(HWND hwnd) {
+        platform::ScopedWindowDC dc(hwnd);
+        platform::UniqueMemDC buffer(CreateCompatibleDC(dc.Get()));
+        RECT area{0, 0, 640, 320};
+        platform::UniqueGdi<HBITMAP> bmp(CreateCompatibleBitmap(dc.Get(), area.right, area.bottom));
+        auto previous = SelectObject(buffer.Get(), bmp.Get());
+        render::ChatRenderer renderer;
+        CHECK(renderer.InitializeFactories());
+        auto props = D2D1::RenderTargetProperties(D2D1_RENDER_TARGET_TYPE_SOFTWARE,
+            D2D1::PixelFormat(DXGI_FORMAT_B8G8R8A8_UNORM, D2D1_ALPHA_MODE_IGNORE), 96, 96);
+        platform::ComPtr<ID2D1DCRenderTarget> target;
+        CHECK(SUCCEEDED(renderer.d2d_factory_->CreateDCRenderTarget(&props, target.Put())));
+        CHECK(SUCCEEDED(target->BindDC(buffer.Get(), &area)));
+        renderer.BindTarget(target.Get());
+        renderer.brush_text_->SetColor(D2D1::ColorF(D2D1::ColorF::White));
+        for (auto latex : {R"(L=\int_0^{2\pi}\sqrt{[x'(t)]^2+[y'(t)]^2}\,dt)",
+                           R"(\sqrt[3]{1+\sqrt{\frac{x}{y}}})"}) {
+            auto box = renderer.MeasureMathNode(render::ParseLatexMath(latex), 16, true);
+            for (int scale : {1, 2}) {
+                target->SetDpi(96.f * scale, 96.f * scale);
+                // Scroll the same formula into view from different document positions.
+                for (float offset : {0.f, 2048.f}) {
+                    target->BeginDraw();
+                    target->Clear(D2D1::ColorF(D2D1::ColorF::Black));
+                    target->SetTransform(D2D1::Matrix3x2F::Translation(0, -offset));
+                    renderer.DrawMathBox(*box, 12, 64 + offset);
+                    CHECK(SUCCEEDED(target->EndDraw()));
+                    bool ink = false;
+                    for (int x = 0; x < area.right; ++x) {
+                        ink |= GetPixel(buffer.Get(), x, 64 * scale) != RGB(0,0,0);
+                        CHECK(GetPixel(buffer.Get(), x, 128 * scale) == RGB(0,0,0));
+                    }
+                    CHECK(ink);
+                }
+            }
+        }
+        SelectObject(buffer.Get(), previous);
+    }
+
     static void CheckWakePlacement() {
         struct MonitorCase { RECT work; UINT dpi; };
         // Taskbar reservations on the bottom, left, and top, plus a small work area.
@@ -162,6 +318,7 @@ struct WindowTest {
     }
 
     static void Run() {
+        CheckStreamingBlockLayout();
         CheckWakePlacement();
         storage::Database db;
         CHECK(db.Open(":memory:"));
@@ -178,6 +335,7 @@ struct WindowTest {
         CHECK(CreateWindowW(main.lpszClassName, L"", WS_POPUP | WS_THICKFRAME | WS_CLIPCHILDREN,
                             0, 0, 680, 480, nullptr, nullptr, inst, &w));
         w.CreateChildControls(inst);
+        CheckRadicalBounds(w.hwnd_);
         w.settings_.dark_theme = false;
         w.key_configured_ = true;
         w.ApplyTheme();
@@ -512,6 +670,21 @@ struct WindowTest {
         }
         CHECK(toggle_y > text_y && w.renderer_.HitTest(130, toggle_y, 0).action == Action::None);
         Snapshot(w, "chat-dark.png");
+        {
+            auto saved = w.messages_;
+            w.messages_[0].images.clear();
+            w.messages_[0].content = "摆线的一拱有多长？";
+            w.messages_[1].reasoning_content.clear();
+            w.messages_[1].content = R"(参数方程的弧长公式为
+
+$$L=\int_0^{2\pi}\sqrt{[x'(t)]^2+[y'(t)]^2}\,dt$$
+
+求导后代入，得到
+
+$$L=\int_0^{2\pi}\sqrt{2-2\cos t}\,dt=8$$)";
+            Snapshot(w, "radicals.png");
+            w.messages_ = std::move(saved);
+        }
         auto toggle = [&] {
             auto pt = MAKELPARAM(MulDiv(30, dpi, 96), MulDiv(static_cast<int>(toggle_y), dpi, 96));
             SendMessageW(w.hwnd_chat_, WM_LBUTTONDOWN, MK_LBUTTON, pt);
@@ -633,15 +806,19 @@ struct WindowTest {
 };
 }
 
-int main() {
+int main(int argc, char** argv) {
     if (FAILED(CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED))) return 1;
     InitCommonControls();
     try {
-        flashask::ui::WindowTest::Run();
+        if (argc == 2 && std::string_view(argv[1]) == "--bench-stream-layout") {
+            flashask::ui::WindowTest::BenchmarkStreamingLayout();
+        } else {
+            flashask::ui::WindowTest::Run();
+            std::cout << "Windows UI checks passed\n";
+        }
     } catch (const std::exception& e) {
         std::cerr << "Windows UI test failed: " << e.what() << '\n';
         return 1;
     }
     CoUninitialize();
-    std::cout << "Windows UI checks passed\n";
 }

@@ -79,10 +79,10 @@
       <div>
         <p>流式回答每长出一句，已经排好的前几段可以原样留下。开发版依然解析完整 Markdown，但只为内容或宽度改变的块重建 DirectWrite 布局。</p>
         <table>
-          <caption>2026-12-15 &nbsp; · &nbsp; 本地开发版对照，未包含在 v1.2.9 中</caption>
+          <caption>2026-12-15 &nbsp; · &nbsp; 本地开发版对照，现包含在 v1.2.10 中</caption>
           <thead><tr><th>每次更新的排版耗时</th><th>修改前</th><th>按块复用后</th></tr></thead>
-          <tbody><tr><th>中位数</th><td>0.562 ms</td><td>0.065 ms</td></tr>
-            <tr><th>P95</th><td>1.355 ms</td><td>0.139 ms</td></tr></tbody>
+          <tbody><tr><th>中位数</th><td>0.562 ms</td><td>0.0605 ms</td></tr>
+            <tr><th>P95</th><td>1.355 ms</td><td>0.1146 ms</td></tr></tbody>
         </table>
         <p>计时覆盖 Markdown 解析、文字排版和点击区域计算。网络、模型输出、绘制与冷启动都在计时之外。正在增长的单个长段落或代码块仍要重排。</p>
         <details>
@@ -97,7 +97,7 @@
     <section class="entry" id="build">
       <div class="label"><span>04 &nbsp; / &nbsp; Native</span><h2>拆开压缩包</h2></div>
       <div>
-        <p>v1.2.9 便携 ZIP 共 822,038 字节，其中 FlashAsk.exe 为 1,464,320 字节。其余是使用说明和许可文件。</p>
+        <p>v1.2.10 便携 ZIP 约 0.8 MB，解压后的 FlashAsk.exe 约 1.4 MB。其余是使用说明和许可文件。</p>
         <p>C++20 和 Win32 负责窗口、全局快捷键与托盘。Direct2D 绘制界面，DirectWrite 排版。截图先在本机取得，再交给后台线程用 WIC 编码。发送时由 WinHTTP 直连 DeepSeek。整个界面不需要 Electron 或 WebView2。</p>
         <h3>在自己的电脑上复测待机占用</h3>
         <p>先从托盘退出 FlashAsk。按<a href="https://github.com/shuirongshen/FlashAsk#readme">仓库说明</a>准备 MSVC、Windows SDK、CMake 和 Ninja，在能找到 CTest 的 PowerShell 中进入仓库根目录。</p>

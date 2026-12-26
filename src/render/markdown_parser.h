@@ -21,6 +21,8 @@ struct InlineSpan {
     std::string text;      // Display text (for InlineMath, formatted Unicode)
     std::string url;       // Only set for Link (validated http/https)
     std::string raw_latex; // Only set for InlineMath
+
+    bool operator==(const InlineSpan&) const = default;
 };
 
 enum class BlockType {
@@ -46,6 +48,8 @@ struct MarkdownBlock {
     std::vector<std::vector<std::string>> table_rows;
     bool has_header_row = false;
     bool math_is_fallback = false;
+
+    bool operator==(const MarkdownBlock&) const = default;
 };
 
 struct MarkdownDocument {

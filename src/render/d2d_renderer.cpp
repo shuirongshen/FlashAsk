@@ -727,7 +727,8 @@ void ChatRenderer::DrawMathBox(const MeasuredMathBox& box, float x, float baseli
         float rx0 = body_x - box.radical_w - 1.5f;
         float top_y = baseline_y + box.radical_top_y;
         float bot_y = baseline_y + box.descent - 2.0f;
-        float mid_y = (top_y + bot_y) * 0.55f;
+        // Interpolate within the radical, independent of its document position.
+        const float mid_y = top_y + (bot_y - top_y) * 0.55f;
 
         // Crisp radical tick + diagonal up + horizontal overbar
         rt_->DrawLine(D2D1::Point2F(rx0, mid_y + 2.0f),
@@ -880,12 +881,15 @@ float ChatRenderer::MeasureAndLayoutMessage(size_t index, const Message& msg, fl
                         entry.cached_width != content_w;
 
     if (need_rebuild) {
+        auto previous = std::move(entry);
+        entry = MessageLayoutCache{};
+        const bool same_message = previous.msg_id == msg.id;
+        const bool same_width = previous.cached_width == content_w;
         // Persisted attachments are immutable. A change in layout width only
         // changes their destination rectangles, not the decoded bitmaps.
-        auto thumbnails = std::move(entry.thumbnails);
-        const bool reuse = msg.id > 0 && entry.msg_id == msg.id && thumbnails.size() == msg.images.size();
-        entry = MessageLayoutCache{};
-        if (reuse) entry.thumbnails = std::move(thumbnails);
+        if (msg.id > 0 && same_message && previous.thumbnails.size() == msg.images.size()) {
+            entry.thumbnails = std::move(previous.thumbnails);
+        }
         entry.msg_id = msg.id;
         entry.status = msg.status;
         entry.has_citations = !msg.citations.empty();
@@ -942,23 +946,41 @@ float ChatRenderer::MeasureAndLayoutMessage(size_t index, const Message& msg, fl
                 entry.thinking_header_h = 26.0f;
                 y += entry.thinking_header_h;
                 if (msg.thinking_expanded) {
-                    std::wstring wt = utf8::ToWide(msg.reasoning_content);
-                    entry.thinking_wtext = wt;
-                    dwrite_factory_->CreateTextLayout(
-                        wt.c_str(), static_cast<UINT32>(wt.size()),
-                        fmt_small_.Get(), content_w - 24.0f, 20000.0f, entry.thinking_layout.Put());
-                    DWRITE_TEXT_METRICS tm{};
-                    if (entry.thinking_layout) entry.thinking_layout->GetMetrics(&tm);
-                    entry.thinking_body_h = tm.height + 16.0f;
+                    if (same_message && same_width && previous.reasoning_hash == rhash && previous.thinking_layout) {
+                        entry.thinking_wtext = std::move(previous.thinking_wtext);
+                        entry.thinking_layout = std::move(previous.thinking_layout);
+                        entry.thinking_body_h = previous.thinking_body_h;
+                    } else {
+                        auto& wt = entry.thinking_wtext;
+                        wt = utf8::ToWide(msg.reasoning_content);
+                        dwrite_factory_->CreateTextLayout(
+                            wt.c_str(), static_cast<UINT32>(wt.size()),
+                            fmt_small_.Get(), content_w - 24.0f, 20000.0f, entry.thinking_layout.Put());
+                        DWRITE_TEXT_METRICS tm{};
+                        if (entry.thinking_layout) entry.thinking_layout->GetMetrics(&tm);
+                        entry.thinking_body_h = tm.height + 16.0f;
+                    }
                     y += entry.thinking_body_h;
                 }
                 y += 8.0f;
             }
 
-            // Markdown blocks for assistant content
+            // Reparse so a new line can reinterpret the preceding block, such
+            // as when a table separator arrives. Only reuse identical blocks.
             MarkdownDocument doc = ParseMarkdown(msg.content);
-            for (const auto& b : doc.blocks) {
-                CachedBlockLayout cblk;
+            const bool reuse_blocks = same_message && same_width && !previous.streaming_blocks.empty();
+            if (reuse_blocks) entry.blocks = std::move(previous.blocks);
+            else previous.blocks.clear();
+            entry.blocks.resize(doc.blocks.size());
+            for (size_t i = 0; i < doc.blocks.size(); ++i) {
+                const auto& b = doc.blocks[i];
+                auto& cblk = entry.blocks[i];
+                if (reuse_blocks && i < previous.streaming_blocks.size() && b == previous.streaming_blocks[i]) {
+                    cblk.top_offset = y;
+                    y += cblk.height + 8.0f;
+                    continue;
+                }
+                cblk = CachedBlockLayout{};
                 cblk.type = b.type;
                 cblk.top_offset = y;
                 cblk.language = b.language;
@@ -1062,8 +1084,8 @@ float ChatRenderer::MeasureAndLayoutMessage(size_t index, const Message& msg, fl
                 }
 
                 y += cblk.height + 8.0f;
-                entry.blocks.push_back(std::move(cblk));
             }
+            if (msg.status == MessageStatus::Streaming) entry.streaming_blocks = std::move(doc.blocks);
 
             if (msg.status == MessageStatus::Error && !msg.error_message.empty()) {
                 y += 28.0f;

@@ -3,7 +3,6 @@
 #include "render/math_formatter.h"
 
 #include <algorithm>
-#include <cctype>
 
 namespace flashask::render {
 
@@ -17,6 +16,12 @@ std::string_view Trim(std::string_view s) {
         s.remove_suffix(1);
     }
     return s;
+}
+
+size_t OrderedListDigitCount(std::string_view line) {
+    size_t count = 0;
+    while (count < line.size() && line[count] >= '0' && line[count] <= '9') ++count;
+    return count > 0 && line.substr(count).starts_with(". ") ? count : 0;
 }
 
 bool IsTableSeparatorLine(std::string_view line) {
@@ -336,22 +341,18 @@ MarkdownDocument ParseMarkdown(std::string_view markdown) {
         }
 
         // Ordered list item: 1. ... (overflow-safe, never throws std::out_of_range)
-        {
-            size_t d = 0;
-            while (d < trimmed.size() && std::isdigit(static_cast<unsigned char>(trimmed[d]))) ++d;
-            if (d > 0 && d + 1 < trimmed.size() && trimmed[d] == '.' && trimmed[d + 1] == ' ') {
-                int num = 0;
-                for (size_t k = 0; k < std::min<size_t>(d, 9); ++k) {
-                    num = num * 10 + (trimmed[k] - '0');
-                }
-                MarkdownBlock blk;
-                blk.type = BlockType::OrderedListItem;
-                blk.list_number = num;
-                blk.spans = ParseInlineSpans(trimmed.substr(d + 2));
-                doc.blocks.push_back(std::move(blk));
-                ++i;
-                continue;
+        if (const size_t digits = OrderedListDigitCount(trimmed); digits > 0) {
+            int num = 0;
+            for (size_t k = 0; k < std::min<size_t>(digits, 9); ++k) {
+                num = num * 10 + (trimmed[k] - '0');
             }
+            MarkdownBlock blk;
+            blk.type = BlockType::OrderedListItem;
+            blk.list_number = num;
+            blk.spans = ParseInlineSpans(trimmed.substr(digits + 2));
+            doc.blocks.push_back(std::move(blk));
+            ++i;
+            continue;
         }
 
         // Regular paragraph (merge consecutive plain lines; ALWAYS consume the first line so
@@ -367,7 +368,7 @@ MarkdownDocument ParseMarkdown(std::string_view markdown) {
                     is_valid_heading = (lvl > 0 && lvl < t.size() && t[lvl] == ' ');
                 }
                 if (t.empty() || t.starts_with("```") || t.starts_with("$$") || t.starts_with("\\[") ||
-                    is_valid_heading || t.starts_with(">") || IsHorizontalRule(t) ||
+                    is_valid_heading || t.starts_with(">") || IsHorizontalRule(t) || OrderedListDigitCount(t) > 0 ||
                     (t.size() >= 2 && (t[0] == '-' || t[0] == '*' || t[0] == '+') && t[1] == ' ')) {
                     break;
                 }

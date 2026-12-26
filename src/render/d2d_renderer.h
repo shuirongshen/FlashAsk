@@ -77,7 +77,7 @@ struct MeasuredMathBox {
 };
 
 // Direct2D + DirectWrite chat viewport renderer with native 2D mathematical typesetting.
-// - Incremental per-message layout caching (only relayouts dirty/streaming messages or on resize).
+// - Caches message layout and reuses unchanged blocks while a reply streams.
 // - Viewport virtualization: skips drawing messages completely outside [scroll_y, scroll_y + height].
 // - Native 2D LaTeX math engine for both block ($$...$$) and inline ($...$) formulas.
 // - Releases GPU render target & brushes on ReleaseDeviceResources() when window is hidden.
@@ -188,6 +188,7 @@ private:
         std::vector<Thumbnail> thumbnails;
         D2D1_RECT_F user_bubble{};  // relative to message top
         std::vector<CachedBlockLayout> blocks;
+        std::vector<MarkdownBlock> streaming_blocks;
     };
 
     platform::ComPtr<ID2D1Factory> d2d_factory_;
